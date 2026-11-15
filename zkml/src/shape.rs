@@ -495,17 +495,16 @@ impl Shape {
         Ok(slices)
     }
 
-    /// Converts the shape to four dimensions.
+    /// Converts the shape to four dimensions, in `(N, C, H, W)` order.
+    ///
+    /// Shapes of rank < 4 are padded with leading `1`s (e.g. `[H, W]` becomes
+    /// `[1, 1, H, W]`), keeping the existing dimensions as the trailing,
+    /// most-minor ones. Shapes of rank > 4 are left untouched.
     pub fn to_4d(&self) -> Self {
         let mut shape = self.0.clone();
 
-        // XXX: shouldnt this be <= 4?
-        if shape.len() == 3 {
-            shape.insert(0, 1)
-        }
-
-        while shape.len() != 4 {
-            shape.push(1);
+        while shape.len() < 4 {
+            shape.insert(0, 1);
         }
 
         Self(shape)
@@ -786,5 +785,30 @@ mod test {
             let roundtrip = shape.unsqueeze_front(i).squeeze_front(i);
             assert_eq!(roundtrip, shape);
         }
+    }
+
+    #[test]
+    fn test_to_4d() {
+        // Rank 1: the single dimension must end up as the trailing (W) axis,
+        // not the leading (N) one.
+        let shape = Shape::new(vec![7]);
+        assert_eq!(shape.to_4d(), vec![1, 1, 1, 7].into());
+
+        // Rank 2: existing dims are the trailing (H, W) axes.
+        let shape = Shape::new(vec![5, 7]);
+        assert_eq!(shape.to_4d(), vec![1, 1, 5, 7].into());
+
+        // Rank 3: existing dims are the trailing (C, H, W) axes.
+        let shape = Shape::new(vec![3, 5, 7]);
+        assert_eq!(shape.to_4d(), vec![1, 3, 5, 7].into());
+
+        // Rank 4: already 4D, must be left untouched.
+        let shape = Shape::new(vec![2, 3, 5, 7]);
+        assert_eq!(shape.to_4d(), shape);
+
+        // Rank > 4: no well-defined 4D padding, must be left untouched
+        // rather than looping forever trying to reach length 4.
+        let shape = Shape::new(vec![2, 3, 5, 7, 11]);
+        assert_eq!(shape.to_4d(), shape);
     }
 }

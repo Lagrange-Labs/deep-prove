@@ -92,7 +92,10 @@ impl<F: PrimeField, PCS: CommitmentScheme> VerifierContext<F, PCS> {
 
 impl Model<Element> {
     /// Helper method employed to build the context data which is independent from the input shape.
-    fn build_global_context_data<F: PrimeField, PCS: CommitmentScheme<Field = F>>(
+    fn build_global_context_data<
+        F: PrimeField + crate::mapped::MappableElement,
+        PCS: CommitmentScheme<Field = F>,
+    >(
         &self,
         input_shapes: &[Shape],
     ) -> anyhow::Result<(
@@ -200,7 +203,10 @@ impl Model<Element> {
     }
 
     /// Generate the prover and verifier contexts for the input shape embedded in the model
-    pub fn generate_contexts<F: PrimeField, PCS: CommitmentScheme<Field = F>>(
+    pub fn generate_contexts<
+        F: PrimeField + crate::mapped::MappableElement,
+        PCS: CommitmentScheme<Field = F>,
+    >(
         &self,
     ) -> anyhow::Result<(ProverContext<'static, F, PCS>, VerifierContext<F, PCS>)> {
         // NOTE: here we pad the tensor because trace is unpadded - both the layer and this logic pad the tensor
@@ -234,10 +240,13 @@ impl Model<Element> {
     /// For models with variable input shapes (like LLMs) the maximum possible input shape should be passed here.
     /// Given the maximum possible input shape this method constructs prover and verifier contexts suitable for all
     /// acceptable inputs.
-    pub fn generate_contexts_for_input_shapes<F: PrimeField, PCS: CommitmentScheme<Field = F>>(
+    pub fn generate_contexts_for_input_shapes<
+        F: PrimeField + crate::mapped::MappableElement,
+        PCS: CommitmentScheme<Field = F>,
+    >(
         &self,
         input_shapes: Vec<Shape>,
-    ) -> anyhow::Result<(ProverContext<'_, F, PCS>, VerifierContext<F, PCS>)> {
+    ) -> anyhow::Result<(ProverContext<'static, F, PCS>, VerifierContext<F, PCS>)> {
         let span = info_span!(
             "zkml_generate_contexts_for_input_shapes",
             inputs = input_shapes.len()

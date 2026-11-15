@@ -144,6 +144,14 @@ impl<F: PrimeField, PCS: CommitmentScheme> SerializableGraphCtx<F, PCS> {
         &self.engine
     }
 
+    /// Get a reference to the prover context (model context, commitment context, lookup tables).
+    ///
+    /// Lets callers rebuild derived data (e.g. a chunking strategy) from a context that was
+    /// deserialized from a cache, without re-running expensive context generation.
+    pub fn prover_ctx(&self) -> &ProverContext<'static, F, PCS> {
+        &self.ctx
+    }
+
     /// Update the LLM max_context window on the underlying inference engine.
     pub fn set_llm_max_context(&mut self, max_context: usize) {
         self.engine.set_llm_max_context(max_context);

@@ -29,7 +29,9 @@ path = "src/bin/cli/main.rs"
 tenstore.workspace = true
 zkml.workspace = true
 
-alloy = { version = "1.0.22", default-features = false, features = ["signer-local"] }
+alloy = { version = "1.0.22", default-features = false, features = [
+  "signer-local",
+] }
 alloy-signer = "1.0.25"
 anyhow.workspace = true
 ark-bn254.workspace = true
@@ -40,32 +42,33 @@ base64.workspace = true
 bincode.workspace = true
 clap = { workspace = true, features = ["cargo", "derive", "env"] }
 derive_more = { workspace = true, features = ["from"] }
-exponential-backoff.workspace = true
 dp-crypto.workspace = true
+exponential-backoff.workspace = true
 futures = { version = "0.3.30" }
 humansize = "2.1.3"
 libc = "0.2.181"
 machine-uid = "0.5.3"
 memmap2.workspace = true
 object_store.workspace = true
+postcard = "1.1"
 redact = { version = "0.1.11", features = ["zeroize"] }
+rmp-serde.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-postcard = "1.1"
 sha2 = "0.10.9"
 telemetry = { package = "telemetry", path = "../telemetry" }
 tempfile.workspace = true
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "fs"] }
 tracing.workspace = true
-ureq.workspace = true
-url.workspace = true
 tracing-subscriber = { workspace = true, features = [
   "env-filter",
   "fmt",
   "json",
 ] }
 tract-onnx = { workspace = true }
+ureq.workspace = true
+url.workspace = true
 utils = { path = "../utils" }
 uuid.workspace = true
 zeroize = "1.8.1"

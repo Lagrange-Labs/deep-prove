@@ -666,7 +666,7 @@ impl Driver<Element> {
         &self,
     ) -> anyhow::Result<(ProverContext<'_, F, PCS>, LLMVerifierContext<F, PCS>)>
     where
-        F: PrimeField,
+        F: PrimeField + crate::mapped::MappableElement,
         PCS: CommitmentScheme<Field = F>,
     {
         // compute shapes for all possible input sequence lengths
@@ -699,7 +699,7 @@ impl Driver<Element> {
         &self,
     ) -> anyhow::Result<(ProverContext<'static, F, PCS>, LLMVerifierContext<F, PCS>)>
     where
-        F: PrimeField,
+        F: PrimeField + crate::mapped::MappableElement,
         PCS: CommitmentScheme<Field = F>,
     {
         debug!(

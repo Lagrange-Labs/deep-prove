@@ -203,6 +203,11 @@ where
         );
     }
 
+    /// The proving context backing this prover.
+    pub(crate) fn ctx(&self) -> &'a ProverContext<'a, F, PCS> {
+        self.ctx
+    }
+
     pub(crate) fn lookup_witness(
         &self,
         id: NodeId,

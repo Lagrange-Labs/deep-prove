@@ -12,7 +12,7 @@ use dp_crypto::{
         CommitmentScheme,
         transcript::{AppendToTranscript, Transcript},
     },
-    poly::dense::DensePolynomial,
+    poly::{dense::DensePolynomial, slice::SmartSlice},
 };
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -27,11 +27,142 @@ use crate::{
     tensor::CommitmentId,
 };
 
+/// Where a committed polynomial's evaluations live.
+///
+/// Both variants are read-only once constructed, and both hand out `&[F]`, so the proving code
+/// is indifferent to which one it has. The distinction exists because the model polynomials are
+/// large, written once and then only read, which makes them worth keeping out of anonymous
+/// memory; witness polynomials are small and short-lived, so they stay on the heap.
+#[derive(Clone, Debug)]
+pub(crate) enum PolyBacking<'a, F: PrimeField> {
+    /// Evaluations on the heap. The only form a witness polynomial takes, and the default for
+    /// model polynomials.
+    Heap(ArcMultilinearExtension<'a, F>),
+    /// Evaluations owned by something that lends them out in place; today a
+    /// [`crate::mapped::MappedVec`].
+    ///
+    /// Type-erased on purpose. A concrete `MappedVec<F>` would force `F: MappableElement` onto
+    /// `CommittedPolynomial` and from there onto every generic `F` in the proving code, even
+    /// though only the construction site can know whether the bound holds.
+    Mapped(std::sync::Arc<dyn EvalsOwner<F>>),
+}
+
+/// Lends out a slice of evaluations it owns.
+pub(crate) trait EvalsOwner<F>: Send + Sync + std::fmt::Debug {
+    fn evals(&self) -> &[F];
+}
+
+impl<F: crate::mapped::MappableElement> EvalsOwner<F> for crate::mapped::MappedVec<F> {
+    fn evals(&self) -> &[F] {
+        self
+    }
+}
+
+impl<'a, F: PrimeField> PolyBacking<'a, F> {
+    /// The evaluations, borrowed in place.
+    pub(crate) fn evals(&self) -> &[F] {
+        match self {
+            PolyBacking::Heap(poly) => poly.evals_ref(),
+            PolyBacking::Mapped(owner) => owner.evals(),
+        }
+    }
+
+    /// Move a freshly built polynomial to file backing when policy says it is worth it.
+    ///
+    /// Called as each model polynomial is produced, so the large ones never accumulate on the
+    /// heap: only the polynomial currently being spilled is resident in both forms, and the heap
+    /// copy is dropped as soon as the mapping exists. Falls back to the heap on any failure --
+    /// an unwritable directory is a reason to use more memory, not to abort a proof.
+    pub(crate) fn spilled(poly: DensePolynomial<'a, F>) -> Self
+    where
+        F: crate::mapped::MappableElement,
+    {
+        let config = crate::mapped::store_config();
+        let bytes = std::mem::size_of_val(poly.evals_ref());
+        if bytes < config.min_bytes {
+            return PolyBacking::Heap(poly.into());
+        }
+        let Some(dir) = config.backing_dir() else {
+            return PolyBacking::Heap(poly.into());
+        };
+
+        let spill = || -> anyhow::Result<crate::mapped::MappedVec<F>> {
+            let mut builder = crate::mapped::MappedVecBuilder::<F>::new_in(dir)?;
+            builder.extend_from_slice(poly.evals_ref())?;
+            builder.freeze()
+        };
+        match spill() {
+            Ok(mapped) => {
+                tracing::debug!(
+                    "spilled a {} MiB polynomial to {}",
+                    bytes >> 20,
+                    dir.display()
+                );
+                PolyBacking::Mapped(std::sync::Arc::new(mapped))
+            }
+            Err(e) => {
+                tracing::warn!("could not spill a polynomial to {}: {e}", dir.display());
+                PolyBacking::Heap(poly.into())
+            }
+        }
+    }
+
+    /// Number of variables, derived from the evaluation count.
+    pub(crate) fn num_vars(&self) -> usize {
+        self.evals().len().ilog2() as usize
+    }
+
+    /// The heap representation, if this is heap-backed.
+    ///
+    /// Used by the lookup paths, which need an `Arc` they can share into the logup prover. Those
+    /// only ever see witness polynomials, which are always `Heap`.
+    pub(crate) fn as_heap(&self) -> Option<&ArcMultilinearExtension<'a, F>> {
+        match self {
+            PolyBacking::Heap(poly) => Some(poly),
+            PolyBacking::Mapped(_) => None,
+        }
+    }
+}
+
+impl<'a, F: PrimeField> From<DensePolynomial<'a, F>> for PolyBacking<'a, F> {
+    fn from(poly: DensePolynomial<'a, F>) -> Self {
+        PolyBacking::Heap(poly.into())
+    }
+}
+
+/// Serializes identically to the previous `ArcMultilinearExtension` field, so saved proving
+/// parameters stay compatible in both directions. A mapped polynomial is materialized to do it,
+/// which is acceptable because saving parameters is a deliberate one-off.
+impl<'a, F: PrimeField> Serialize for PolyBacking<'a, F>
+where
+    F: ark_serialize::CanonicalSerialize,
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            PolyBacking::Heap(poly) => poly.serialize(serializer),
+            PolyBacking::Mapped(owner) => {
+                DensePolynomial::new(owner.evals().to_vec()).serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de, 'a, F: PrimeField> Deserialize<'de> for PolyBacking<'a, F>
+where
+    F: ark_serialize::CanonicalDeserialize,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Always heap-backed on load: re-establishing a mapping is the job of the parameter
+        // format, not of this deserializer.
+        DensePolynomial::deserialize(deserializer).map(|poly| PolyBacking::Heap(poly.into()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct CommittedPolynomial<'a, F: PrimeField, PCS: CommitmentScheme> {
     pub(super) chunk_commitments: Vec<PCS::Commitment>,
-    pub(crate) polynomial: ArcMultilinearExtension<'a, F>,
+    pub(crate) polynomial: PolyBacking<'a, F>,
 }
 
 impl<'a, F: PrimeField, PCS: CommitmentScheme> ChunkedCommitment
@@ -42,22 +173,36 @@ impl<'a, F: PrimeField, PCS: CommitmentScheme> ChunkedCommitment
     }
 
     fn num_vars(&self) -> usize {
-        self.polynomial.num_vars()
+        // Both backings hold exactly `2^num_vars` evaluations.
+        self.polynomial.evals().len().ilog2() as usize
     }
 }
 
 impl<'a, F: PrimeField, PCS: CommitmentScheme> CommittedPolynomial<'a, F, PCS> {
-    pub fn polynomial(&self) -> &DensePolynomial<'a, F> {
-        self.polynomial.as_ref()
+    /// A borrowed view of the evaluations.
+    ///
+    /// Returned by value rather than by reference: a mapped polynomial has no `DensePolynomial`
+    /// to lend out, so the view is built over the borrowed evaluations instead.
+    pub fn polynomial(&self) -> DensePolynomial<'_, F> {
+        DensePolynomial::new_from_smart_slice(SmartSlice::Borrowed(self.polynomial.evals()))
     }
 
     pub(crate) fn chunked_polys(&self) -> Vec<DensePolynomial<'_, F>> {
-        self.polynomial.as_view_chunks(self.num_chunks())
+        let evals = self.polynomial.evals();
+        let num_chunks = self.num_chunks();
+        let chunk_len = evals.len() / num_chunks;
+        (0..num_chunks)
+            .map(|i| {
+                DensePolynomial::new_from_smart_slice(SmartSlice::Borrowed(
+                    &evals[i * chunk_len..(i + 1) * chunk_len],
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn batch_commit(
         prover_params: &PCS::ProverSetup,
-        polys: Vec<DensePolynomial<'a, F>>,
+        polys: Vec<PolyBacking<'a, F>>,
     ) -> anyhow::Result<Vec<Self>>
     where
         PCS: CommitmentScheme<Field = F>,
@@ -66,12 +211,26 @@ impl<'a, F: PrimeField, PCS: CommitmentScheme> CommittedPolynomial<'a, F, PCS> {
             .iter()
             .map(|poly| num_chunks_for_polynomial(poly.num_vars()))
             .collect_vec();
+        // Chunk views borrow the evaluations in place, so this works the same whether a backing
+        // is on the heap or in a mapping, and never copies.
         let chunked_mles = polys
             .iter()
             .zip(&num_chunks_per_poly)
-            .flat_map(|(poly, &num_chunks)| poly.as_view_chunks(num_chunks))
+            .flat_map(|(poly, &num_chunks)| {
+                let evals = poly.evals();
+                let chunk_len = evals.len() / num_chunks;
+                (0..num_chunks)
+                    .map(|i| {
+                        DensePolynomial::new_from_smart_slice(SmartSlice::Borrowed(
+                            &evals[i * chunk_len..(i + 1) * chunk_len],
+                        ))
+                    })
+                    .collect_vec()
+            })
             .collect_vec();
         let mut commitments_iter = PCS::batch_commit(prover_params, &chunked_mles)?.into_iter();
+        // The borrows above end here, so the backings can be moved into the results.
+        drop(chunked_mles);
         Ok(polys
             .into_iter()
             .zip(num_chunks_per_poly)
@@ -81,7 +240,7 @@ impl<'a, F: PrimeField, PCS: CommitmentScheme> CommittedPolynomial<'a, F, PCS> {
                     .collect();
                 CommittedPolynomial {
                     chunk_commitments: comms,
-                    polynomial: poly.into(),
+                    polynomial: poly,
                 }
             })
             .collect())
@@ -143,7 +302,7 @@ where
 impl<'a, F, PCS> GlobalCommitmentContext<'a, F, PCS>
 where
     PCS: CommitmentScheme<Field = F>,
-    F: PrimeField,
+    F: PrimeField + crate::mapped::MappableElement,
 {
     /// Make a new [`GlobalCommitmentContext`]
     pub fn new<R: Rng>(
@@ -173,13 +332,16 @@ where
         // Then we do the same for any table commitments but here we set all of them to have `table_node_id`.
         let table_commitments_check = lookup_ctx.iter().any(|table| table.commit_output_column());
         let model_commitments = if !polys.is_empty() || table_commitments_check {
-            let (model_poly_ids, model_polys): (Vec<_>, Vec<_>) = polys
+            // Each polynomial is spilled to file backing as it is taken, when policy allows, so
+            // the large ones are never all resident on the heap at once.
+            let (model_poly_ids, model_polys): (Vec<_>, Vec<PolyBacking<'a, F>>) = polys
                 .into_iter()
                 .chain(lookup_ctx.iter().filter_map(|table| {
                     table
                         .committed_columns::<F>()
                         .map(|mle| (table_poly_id(table.name()), mle))
                 }))
+                .map(|(id, poly)| (id, PolyBacking::spilled(poly)))
                 .unzip();
             // let (model_comms_map, model_polys) = polys
             // .into_iter()
@@ -295,6 +457,18 @@ where
 }
 
 impl<'a, F: PrimeField, PCS: CommitmentScheme<Field = F>> CommitmentProverCtx<'a, F, PCS> {
+    /// Borrow the evaluations of an already committed model polynomial.
+    ///
+    /// Layers proving against a static tensor should use this rather than rebuilding the
+    /// polynomial from the quantized tensor: the committed copy is already resident for the whole
+    /// proving session, so rebuilding it both wastes time and doubles its peak footprint. It also
+    /// guarantees the prover operates on exactly the evaluations that were committed.
+    pub(crate) fn model_poly(&self, poly_id: &CommitmentId) -> Option<DensePolynomial<'_, F>> {
+        self.model_commitments
+            .get(poly_id)
+            .map(|committed| committed.polynomial())
+    }
+
     /// Helper method to commit to polynomial.
     pub fn commit(
         &self,
@@ -326,7 +500,10 @@ impl<'a, F: PrimeField, PCS: CommitmentScheme<Field = F>> CommitmentProverCtx<'a
         &self,
         polys: Vec<DensePolynomial<'b, F>>,
     ) -> anyhow::Result<Vec<CommittedPolynomial<'b, F, PCS>>> {
-        CommittedPolynomial::batch_commit(&self.prover_params, polys)
+        // Witness polynomials stay on the heap: they are small, short-lived, and the lookup
+        // paths need an `Arc` they can share.
+        let backings = polys.into_iter().map(PolyBacking::from).collect();
+        CommittedPolynomial::batch_commit(&self.prover_params, backings)
     }
 
     /// Write the commitment context to the transcript
@@ -343,6 +520,113 @@ impl<'a, F: PrimeField, PCS: CommitmentScheme<Field = F>> CommitmentProverCtx<'a
 
     pub fn table_node_id(&self) -> NodeId {
         self.table_node_id
+    }
+
+    /// Element count of each committed model polynomial, in metadata order.
+    #[cfg(test)]
+    pub(crate) fn model_poly_lengths(&self) -> Vec<usize> {
+        self.model_commitments
+            .values()
+            .map(|committed| committed.polynomial.evals().len())
+            .collect()
+    }
+
+    /// Append everything except the polynomial evaluations to `out`, returning the evaluations in
+    /// the order their lengths were recorded.
+    ///
+    /// Saved proving parameters keep the evaluations in a raw, mappable region rather than running
+    /// them through bincode, so that loading can map the file instead of decoding gigabytes onto
+    /// the heap. The caller writes the returned slices contiguously in this order; only each
+    /// polynomial's element count is stored here, which is enough to recompute the offsets.
+    ///
+    /// Components are appended one at a time rather than as a single struct so that this function
+    /// and [`Self::decode_attached`] share one explicit ordering, with no parallel serde types
+    /// that could drift apart.
+    pub(crate) fn encode_detached(&self, out: &mut Vec<u8>) -> anyhow::Result<Vec<&[F]>> {
+        let config = bincode::config::standard();
+        let lengths = self
+            .model_commitments
+            .iter()
+            .map(|(id, committed)| {
+                (
+                    id.clone(),
+                    committed.chunk_commitments.clone(),
+                    committed.polynomial.evals().len() as u64,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        out.extend(bincode::serde::encode_to_vec(&self.prover_params, config)?);
+        out.extend(bincode::serde::encode_to_vec(&lengths, config)?);
+        out.extend(bincode::serde::encode_to_vec(self.table_node_id, config)?);
+        out.extend(bincode::serde::encode_to_vec(
+            self.max_model_num_vars,
+            config,
+        )?);
+
+        Ok(self
+            .model_commitments
+            .values()
+            .map(|committed| committed.polynomial.evals())
+            .collect())
+    }
+
+    /// Decode metadata written by [`Self::encode_detached`], attaching evaluations as views into
+    /// `map` starting at `raw_start`.
+    ///
+    /// Returns the context and the number of bytes consumed from `buf`.
+    pub(crate) fn decode_attached(
+        buf: &[u8],
+        map: std::sync::Arc<memmap2::Mmap>,
+        raw_start: usize,
+    ) -> anyhow::Result<(Self, usize)>
+    where
+        F: crate::mapped::MappableElement,
+    {
+        let config = bincode::config::standard();
+        let mut at = 0usize;
+
+        let (prover_params, n): (PCS::ProverSetup, _) =
+            bincode::serde::decode_from_slice(&buf[at..], config)?;
+        at += n;
+        #[allow(clippy::type_complexity)]
+        let (lengths, n): (Vec<(CommitmentId, Vec<PCS::Commitment>, u64)>, _) =
+            bincode::serde::decode_from_slice(&buf[at..], config)?;
+        at += n;
+        let (table_node_id, n): (NodeId, _) =
+            bincode::serde::decode_from_slice(&buf[at..], config)?;
+        at += n;
+        let (max_model_num_vars, n): (usize, _) =
+            bincode::serde::decode_from_slice(&buf[at..], config)?;
+        at += n;
+
+        // Offsets follow from the recorded lengths: the evaluations were written contiguously in
+        // this order. `MappedVec::new` checks each resulting range, so a corrupt or truncated file
+        // produces an error here rather than an unsound view.
+        let mut offset = raw_start;
+        let mut model_commitments = BTreeMap::new();
+        for (id, chunk_commitments, len) in lengths {
+            let len = len as usize;
+            let mapped = crate::mapped::MappedVec::<F>::new(map.clone(), offset, len)?;
+            offset += len * std::mem::size_of::<F>();
+            model_commitments.insert(
+                id,
+                CommittedPolynomial {
+                    chunk_commitments,
+                    polynomial: PolyBacking::Mapped(std::sync::Arc::new(mapped)),
+                },
+            );
+        }
+
+        Ok((
+            Self {
+                prover_params,
+                model_commitments,
+                table_node_id,
+                max_model_num_vars,
+            },
+            at,
+        ))
     }
 }
 
@@ -375,5 +659,26 @@ where
 
     pub fn table_node_id(&self) -> NodeId {
         self.table_node_id
+    }
+}
+
+/// Test-only mutator used by `iop::soundness` to corrupt the evaluations the prover opens,
+/// while leaving the commitment that was computed from the original data in place.
+#[cfg(test)]
+impl<'a, F: PrimeField, PCS: CommitmentScheme<Field = F>> CommitmentProverCtx<'a, F, PCS> {
+    pub(crate) fn model_commitments_mut(
+        &mut self,
+    ) -> &mut BTreeMap<CommitmentId, CommittedPolynomial<'a, F, PCS>> {
+        &mut self.model_commitments
+    }
+}
+
+/// Test-only mutator used by `iop::soundness` to point a claim at the wrong commitment.
+#[cfg(test)]
+impl<PCS: CommitmentScheme> CommitmentVerifierCtx<PCS> {
+    pub(crate) fn model_commitments_mut(
+        &mut self,
+    ) -> &mut BTreeMap<CommitmentId, VerifierCommitment<PCS>> {
+        &mut self.model_commitments
     }
 }

@@ -38,7 +38,7 @@ impl RMSNorm<Element> {
             .iter()
             .product::<usize>();
 
-        let lookup_witness = rmsnorm_data.generate_witness(scaled_input, &table)?;
+        let lookup_witness = rmsnorm_data.generate_witness(&scaled_input, &table)?;
 
         let mut element_counts = lookup_witness.get_counts(&table);
         let variant = rmsnorm_data.variant();

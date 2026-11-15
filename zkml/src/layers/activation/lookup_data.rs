@@ -136,7 +136,7 @@ impl ActivationLookupData {
         }
     }
 
-    pub fn get_lookup_witness(&self, input: Tensor<Element>) -> Result<LookupOpWitness> {
+    pub fn get_lookup_witness(&self, input: &Tensor<Element>) -> Result<LookupOpWitness> {
         let table = &self.table;
         self.generate_witness(input, table)
     }

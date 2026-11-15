@@ -85,7 +85,11 @@ where
         .iter()
         .map(|committed_poly| {
             (
-                committed_poly.polynomial.clone(),
+                committed_poly
+                    .polynomial
+                    .as_heap()
+                    .expect("witness polynomials are heap-backed")
+                    .clone(),
                 VerifierCommitment::from(committed_poly),
             )
         })

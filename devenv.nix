@@ -29,13 +29,13 @@ in
     # Python dependencies
     pkgs.zlib
     pkgs.openblas
-  ] ++ (if pkgs.stdenv.isLinux then [ pkgs.linuxPackages.nvidia_x11 ] else []);
+  ] ++ (if pkgs.stdenv.hostPlatform.isLinux then [ pkgs.linuxPackages.nvidia_x11 ] else []);
 
   env = {
     OPENSSL_DEV = pkgs.openssl.dev;
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
     LD_LIBRARY_PATH = "${pkgs.zlib}/lib:${pkgs.openblas}/lib:${pkgs.stdenv.cc.cc.lib}/lib"
-                      + (if pkgs.stdenv.isLinux then " ${pkgs.linuxPackages.nvidia_x11}/lib" else "");
+                      + (if pkgs.stdenv.hostPlatform.isLinux then " ${pkgs.linuxPackages.nvidia_x11}/lib" else "");
     # Point NLTK to pre-installed data in nix store
     NLTK_DATA = "${nltk-data}";
     OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318";
@@ -58,7 +58,7 @@ in
     enable = true;
     channel = "nightly";
     version = "2026-01-27";
-    mold.enable = pkgs.stdenv.isLinux;
+    mold.enable = pkgs.stdenv.hostPlatform.isLinux;
     rustflags = "--cfg tokio_unstable"; # Needed for metrics
   };
   languages.python = {
@@ -66,7 +66,7 @@ in
     venv.enable = true;
     # More recent torch ends up in SIGFPE when evaluating Gemma3
     venv.requirements = ''
-    torch == 2.7.1
+    torch == 2.15
     torchmetrics
     torchvision
     '';

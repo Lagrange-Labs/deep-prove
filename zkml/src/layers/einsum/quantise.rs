@@ -82,6 +82,20 @@ impl EinSum<f32> {
                         weight_max_abs,
                         intermediate_bit_size - 1,
                     );
+                    // `intermediate_bit_size` above budgets exactly `BIT_LEN` bits for the weight,
+                    // unlike the LHS and the non-constant RHS which contribute their scaling's real
+                    // `bit_size()`. That holds only because `model_scaling_factor_from_tensor_and_bias`
+                    // always picks the default quantized domain. Anything wider (an `Embeddings`
+                    // scaling, say, which uses a 24-bit domain) would silently understate the
+                    // accumulator width and mis-size the requant and range-check decompositions, so
+                    // the coupling is asserted rather than left implicit.
+                    ensure!(
+                        weight_scaling.bit_size() <= *quantization::BIT_LEN,
+                        "einsum weight scaling occupies {} bits, but intermediate_bit_size budgets \
+                         only BIT_LEN = {}; widen that computation before using a wider domain",
+                        weight_scaling.bit_size(),
+                        *quantization::BIT_LEN,
+                    );
                     let quantized_weight = weight_tensor.quantize(&weight_scaling);
                     let quantized_bias = bias_opt.as_ref().map(|bias| bias.quantize(&bias_scaling));
                     // If `self.requantise` is set to `true` we include a requantisation step after evaluation

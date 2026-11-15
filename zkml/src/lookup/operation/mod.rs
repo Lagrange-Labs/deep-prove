@@ -102,7 +102,7 @@ pub trait LookupOp {
     /// Generates the witness for the lookup operation. The input tensor is presumed to be in its unpadded form.
     fn generate_witness(
         &self,
-        input: Tensor<Element>,
+        input: &Tensor<Element>,
         value_table: &Table,
     ) -> Result<LookupOpWitness> {
         // Break the input tensor down into chunks over the final two dimensions
@@ -124,7 +124,7 @@ pub trait LookupOp {
         // This takes each unpadded chunk, pads with the correct padding value, rescales and adds rounding constant, and then decomposes into chunks to be passed
         // to the various lookup tables.
         let chunked_inputs = input
-            .into_data()
+            .data()
             .chunks(chunk_size)
             .map(|chunk| {
                 // For each unpadded 2D chunk, pad with the correct padding value.

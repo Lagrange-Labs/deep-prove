@@ -317,7 +317,7 @@ impl ActivationLayer<Element> {
         activation_input: &Tensor<Element>,
     ) -> Result<LookupWitnessGen<'_, F>> {
         let lookup_data = self.get_lookup_data();
-        let lookup_witness = lookup_data.get_lookup_witness(activation_input.clone())?;
+        let lookup_witness = lookup_data.get_lookup_witness(activation_input)?;
 
         let element_counts = lookup_witness.get_counts(&lookup_data.table);
 

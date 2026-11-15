@@ -160,7 +160,7 @@ fn main() -> anyhow::Result<()> {
 
     let args = LLMArgs::parse();
 
-    // either its spceified and if 0 it's the physical cores otherwise what is specified but no more than the logical cores
+    // either its specified and if 0 it's the physical cores otherwise what is specified but no more than the logical cores
     let num_threads = if let Some(nt) = args.num_threads {
         if nt == 0 {
             num_cpus::get_physical()
@@ -225,11 +225,9 @@ fn main() -> anyhow::Result<()> {
 
     let (prover_ctx, mut verifier_ctx) = if let Some(ref params) = args.load_params {
         info!("Loading proving contexts from {params}.pk and {params}.vk...");
-        let prover_ctx = bincode::serde::decode_from_slice(
-            &std::fs::read(format!("{params}.pk"))?,
-            bincode::config::standard(),
-        )?
-        .0;
+        // Mapped rather than decoded: the committed polynomials dominate the file, and reading it
+        // into a `Vec<u8>` before decoding would allocate them twice over.
+        let prover_ctx = zkml::params::load_prover_context(format!("{params}.pk"))?;
         let verifier_ctx = bincode::serde::decode_from_slice(
             &std::fs::read(format!("{params}.vk"))?,
             bincode::config::standard(),
@@ -250,11 +248,7 @@ fn main() -> anyhow::Result<()> {
             bail!("Cannot save parameters if loading parameters is also specified");
         }
         info!("Saving proving contexts to {save_params}.pk and {save_params}.vk...");
-        let mut io = File::create(format!("{save_params}.pk"))?;
-        io.write_all(&bincode::serde::encode_to_vec(
-            &prover_ctx,
-            bincode::config::standard(),
-        )?)?;
+        zkml::params::save_prover_context(format!("{save_params}.pk"), &prover_ctx)?;
         let mut io = File::create(format!("{save_params}.vk"))?;
         io.write_all(&bincode::serde::encode_to_vec(
             &verifier_ctx,

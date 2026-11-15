@@ -36,7 +36,7 @@ impl LookupOp for QuantisedSoftmaxData {
     /// Softmax uses a custom witness generation method, which takes the input tensor after rescaling and shifting have been applied, pads and rescales as necessary, and then decomposes into chunks to be passed to the lookup tables. This method returns that witness.
     fn generate_witness(
         &self,
-        input: Tensor<Element>,
+        input: &Tensor<Element>,
         value_table: &Table,
     ) -> Result<LookupOpWitness> {
         // Break the input tensor down into chunks over the final two dimensions
@@ -58,7 +58,7 @@ impl LookupOp for QuantisedSoftmaxData {
         // This takes each unpadded chunk, pads with the correct padding value, rescales and adds rounding constant, and then decomposes into chunks to be passed
         // to the various lookup tables.
         let chunked_inputs = input
-            .into_data()
+            .data()
             .chunks(chunk_size)
             .map(|chunk| {
                 // For each unpadded 2D chunk, pad with the correct padding value.
@@ -151,7 +151,7 @@ impl Softmax<Element> {
             .iter()
             .product::<usize>();
 
-        let lookup_witness = quant_info.generate_witness(witness_gen_input, table)?;
+        let lookup_witness = quant_info.generate_witness(&witness_gen_input, table)?;
 
         let mut element_counts = lookup_witness.get_counts(table);
         let variant = quant_info.variant();

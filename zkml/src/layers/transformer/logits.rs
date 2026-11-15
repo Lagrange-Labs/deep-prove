@@ -547,7 +547,11 @@ where
             .iter()
             .map(|committed_poly| {
                 (
-                    committed_poly.polynomial.clone(),
+                    committed_poly
+                        .polynomial
+                        .as_heap()
+                        .expect("witness polynomials are heap-backed")
+                        .clone(),
                     VerifierCommitment::from(committed_poly),
                 )
             })
@@ -1305,7 +1309,7 @@ mod test {
         let mut lock = MIN_CHUNK_SIZE.write();
         lock.replace(4); // set the minimum chunk size to 4 to force horizontal chunking on small inputs
 
-        // dowgrade to a read lock to prevent any other test thread to change `MIN_CHUNK_SIZE_TEST` while this test is running
+        // downgrade to a read lock to prevent any other test thread to change `MIN_CHUNK_SIZE_TEST` while this test is running
         let read_lock = RwLockWriteGuard::downgrade_to_upgradable(lock);
         let chunking_strategy = DefaultChunkingStrategy::from(&trace);
         let (proof, io) = P::chunked_prove_local::<_, ThreadPoolExecutor>(

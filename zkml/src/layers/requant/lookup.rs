@@ -11,7 +11,7 @@ impl Requant {
         input: &Tensor<Element>,
     ) -> Result<LookupWitnessGen<'_, F>> {
         let lookup_data = self.activation_lookup_data;
-        let lookup_witness = lookup_data.get_lookup_witness(input.clone())?;
+        let lookup_witness = lookup_data.get_lookup_witness(input)?;
         let element_counts = lookup_witness.get_counts(&lookup_data.table);
 
         let input_evals = lookup_witness.input_mle_evals::<F>(lookup_data.table.num_columns());

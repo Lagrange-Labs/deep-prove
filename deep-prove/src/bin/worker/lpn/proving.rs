@@ -51,7 +51,7 @@ fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::R
 
     let ctx: SerializableGraphCtx<F, Pcs> = {
         let _guard = info_span!("deserialize_ctx", bytes = ctx_bytes.len()).entered();
-        postcard::from_bytes(ctx_bytes).context("failed to deserialize SerializableGraphCtx")?
+        rmp_serde::from_slice(ctx_bytes).context("failed to deserialize SerializableGraphCtx")?
     };
 
     // explicitly check consistency to avoid failures later which are harder to debug.
@@ -77,7 +77,7 @@ fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::R
 
     let mut partitions: Vec<ChunkPartition> = {
         let _guard = info_span!("deserialize_partitions").entered();
-        postcard::from_bytes(
+        rmp_serde::from_slice(
             &BASE64_STANDARD
                 .decode(&chunk.partition)
                 .context("failed to decode partition from Base64")?,
@@ -400,7 +400,7 @@ pub(super) async fn process_job(
                         .map(|&t| Token::from(t as u64))
                         .collect();
 
-                    let verifier_ctx: LLMVerifierContext<F, Pcs> = postcard::from_bytes(
+                    let verifier_ctx: LLMVerifierContext<F, Pcs> = rmp_serde::from_slice(
                         &BASE64_STANDARD
                             .decode(&agg.serialized_verifier_ctx)
                             .context("failed to decode LLM verifier context")?,
@@ -419,7 +419,7 @@ pub(super) async fn process_job(
                     postcard::to_allocvec(&outputs)
                         .context("failed to serialize aggregated LLM proof")
                 } else {
-                    let verifier_ctx: VerifierContext<F, Pcs> = postcard::from_bytes(
+                    let verifier_ctx: VerifierContext<F, Pcs> = rmp_serde::from_slice(
                         &BASE64_STANDARD
                             .decode(&agg.serialized_verifier_ctx)
                             .context("failed to decode verifier context")?,

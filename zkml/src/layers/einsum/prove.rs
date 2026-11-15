@@ -68,13 +68,20 @@ impl EinSum<Element> {
             .context("At least one input tensor must be provided")?
             .to_field();
 
+        // Constants are deliberately *not* padded here. `AxesMapping::fix_axes` reduces every
+        // tensor back to its unpadded shape before building the fixed MLEs, so padding first only
+        // allocates evaluations that are immediately discarded -- and the lift to the field makes
+        // that waste 4x more expensive. For the GPT-2 final projection the constant is the
+        // embedding matrix, where padding grows 50257x768 to 65536x1024 and costs ~0.9 GiB of
+        // `Fr` for nothing. The padded shapes are still needed to derive the output shapes, so
+        // they are recovered from the shape alone below.
         let field_constants = self
             .constant_tensors
             .iter()
             .map(|tensor_opt| {
                 tensor_opt
                     .as_ref()
-                    .map(|tensor| Ok(Tensor::try_from(tensor)?.pad_next_power_of_two().to_field()))
+                    .map(|tensor| Ok(Tensor::try_from(tensor)?.to_field()))
                     .transpose()
             })
             .collect::<Result<Vec<Option<Tensor<F>>>>>()?;
@@ -128,9 +135,12 @@ impl EinSum<Element> {
             unpadded_input_shapes.len()
         );
 
+        // Tensors coming from the trace are already padded, for which this is the identity; the
+        // constants above are left unpadded, so this recovers the padded shape they would have
+        // had without materializing the padded evaluations.
         let input_shapes = full_inputs
             .iter()
-            .map(|t| t.shape().clone())
+            .map(|t| t.shape().next_power_of_two())
             .collect::<Vec<_>>();
         let output_shapes = self.mapping.output_shapes(&input_shapes)?;
 

@@ -41,7 +41,7 @@ trait ChunkedCommitment {
     /// which is committed as M chunks MLEs P_1(x_1,..,x_m),...,P_M(x_1,...,x_m) with m variables each,
     /// this method computes the M coefficients for a claim over a point r=(r_1,...,r_n) such that
     /// P(r_1,...,r_n) = C_1*P_1(r_1,...,r_m)+C_2*P_2(r_1,...r_m)+...+C_M*P_M(r_1,...,r_m).
-    /// More specifically, these coefficiens corresponds to C_1 = eq(0,r_{m+1}..r_n), C_2 = eq(1, r_{m+1}..r_n),
+    /// More specifically, these coefficients corresponds to C_1 = eq(0,r_{m+1}..r_n), C_2 = eq(1, r_{m+1}..r_n),
     /// and so on until C_M=eq(M-1,r_{m+1}..r_n)
     fn batching_coefficients_for_chunks<F: PrimeField>(&self, point: &[F]) -> Vec<F> {
         let num_chunks = self.num_chunks();
@@ -75,13 +75,13 @@ trait ChunkedCommitment {
         }
     }
 
-    /// Compute the humber of variables each chunk of a committed polynomial
+    /// Compute the number of variables each chunk of a committed polynomial
     fn num_vars_for_chunk(&self) -> usize {
         num_vars_for_chunk(self.num_vars(), self.num_chunks())
     }
 }
 
-/// Compute the humber of variables each chunk of a committed polynomial with `poly_num_vars`
+/// Compute the number of variables each chunk of a committed polynomial with `poly_num_vars`
 /// variables
 fn num_vars_for_chunk(poly_num_vars: usize, num_chunks: usize) -> usize {
     poly_num_vars - log2_strict(num_chunks)
@@ -160,6 +160,14 @@ pub struct OpeningProof<F: PrimeField, PCS: CommitmentScheme> {
     sumcheck_evals: Vec<F>,
     /// The opening proof for the commitments FOR the witness polynomials
     pcs_proof: PCS::Proof,
+}
+
+/// Test-only mutator used by `iop::soundness` to perturb a claimed evaluation.
+#[cfg(test)]
+impl<F: PrimeField, PCS: CommitmentScheme> OpeningProof<F, PCS> {
+    pub(crate) fn sumcheck_evals_mut(&mut self) -> &mut Vec<F> {
+        &mut self.sumcheck_evals
+    }
 }
 
 pub fn aggregated_rlc<F: PrimeField>(claims: &[F], challenges: &[F]) -> anyhow::Result<F> {
@@ -353,8 +361,9 @@ mod tests {
                 let claims = committed_polys
                     .iter()
                     .map(|poly| {
-                        let point = gen_point(poly.polynomial.num_vars(), &mut rng);
-                        let eval = poly.polynomial.evaluate(&point)?;
+                        let view = poly.polynomial();
+                        let point = gen_point(view.num_vars(), &mut rng);
+                        let eval = view.evaluate(&point)?;
                         let claim = Claim::new(point, eval);
                         Ok(vec![claim])
                     })

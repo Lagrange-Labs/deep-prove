@@ -65,9 +65,12 @@ impl LookupContext {
         PCS: CommitmentScheme,
     {
         // First we retrieve the multiplicity polynomials
-        let multiplicity_polys = multiplicities_commitments
-            .iter()
-            .map(|committed_poly| &committed_poly.polynomial);
+        let multiplicity_polys = multiplicities_commitments.iter().map(|committed_poly| {
+            committed_poly
+                .polynomial
+                .as_heap()
+                .expect("multiplicity polynomials are heap-backed")
+        });
         self.iter()
             .zip(multiplicity_polys)
             .map(|(table, m_poly)| {
@@ -431,7 +434,7 @@ where
     assert_eq!(
         multiplicities_commitments
             .iter()
-            .map(|p| p.polynomial.len())
+            .map(|p| p.polynomial.evals().len())
             .collect::<Vec<usize>>(),
         multiplicities_poly_len
     );

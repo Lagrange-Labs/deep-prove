@@ -37,6 +37,7 @@ impl InternalKey {
     fn rooted_at(&self, path: &Path) -> PathBuf {
         // The data is assumed to be trusted, and a CHF is not needed
         let mut hasher = DefaultHasher::new();
+        hasher.write(self.run_id.as_bytes());
         hasher.write_usize(self.kind.len());
         hasher.write(self.kind.as_bytes());
         hasher.write_usize(self.id.len());

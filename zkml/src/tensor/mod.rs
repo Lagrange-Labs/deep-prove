@@ -309,6 +309,10 @@ impl Tensor<Element> {
     /// # Panics
     ///
     /// If the input is not a 2D tensor or if either dimension is not a power of two.
+    ///
+    /// Only used by tests: proving code borrows the already committed polynomial out of the
+    /// commitment context rather than lifting a quantized tensor into the field again.
+    #[cfg(test)]
     pub(crate) fn to_2d_mle<F: PrimeField>(&self) -> Result<DensePolynomial<'static, F>> {
         Tensor::<F>::from(self).into_mle_2d()
     }

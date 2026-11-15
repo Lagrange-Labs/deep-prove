@@ -101,7 +101,7 @@ impl LookupOp for RMSNormLookupVerifier {
 
     fn generate_witness(
         &self,
-        _input: Tensor<Element>,
+        _input: &Tensor<Element>,
         _value_table: &Table,
     ) -> Result<crate::lookup::operation::LookupOpWitness> {
         Err(anyhow!(

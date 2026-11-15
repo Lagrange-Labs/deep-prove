@@ -411,25 +411,41 @@ where
 
         let reduced_one_hot = Tensor::new(vec![1, vocab_size].into(), reduced_one_hot)?;
 
-        let embedding_matrix = Tensor::try_from(&self.mat)?.pad_next_power_of_two();
+        let embedding_key = CommitmentId::from(self.mat.storage_key());
+        // Borrow the committed embedding matrix instead of rebuilding it from the quantized
+        // tensor. Rebuilding would clone the tensor, pad it, and lift all of its evaluations into
+        // the field, only to immediately collapse the result down to `vocab_size` evaluations by
+        // fixing the column variables. For GPT-2 that is a ~2.5 GiB round trip to produce 2 MiB of
+        // useful data, while the identical polynomial is already resident in the commitment
+        // context. `fix_low_variables_parallel` consumes the borrow and allocates only the fixed
+        // result.
+        let embedding_mat_mle = prover
+            .ctx()
+            .commitment_ctx
+            .model_poly(&embedding_key)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No committed polynomial found for embedding matrix {embedding_key}"
+                )
+            })?
+            .fix_low_variables_parallel(column_point);
 
         ensure!(
-            vocab_size == embedding_matrix.nrows_2d()?,
-            "Expected {vocab_size} rows for embedding matrix, found {}",
-            embedding_matrix.nrows_2d()?,
+            emb_size.ilog2() as usize == column_point.len(),
+            "Expected {} column variables for the embedding matrix, found {}",
+            emb_size.ilog2(),
+            column_point.len(),
         );
 
         ensure!(
-            emb_size == embedding_matrix.ncols_2d()?,
-            "Expected {emb_size} columns for embedding matrix, found {}",
-            embedding_matrix.ncols_2d()?,
+            vocab_size.ilog2() as usize == embedding_mat_mle.num_vars(),
+            "Expected {} free variables for the embedding matrix after fixing the column \
+             variables, found {}",
+            vocab_size.ilog2(),
+            embedding_mat_mle.num_vars(),
         );
 
         let input_mle = reduced_one_hot.to_mle_2d()?;
-
-        let mut embedding_mat_mle = embedding_matrix.to_2d_mle()?;
-
-        embedding_mat_mle.fix_low_variables_in_place_parallel(column_point);
 
         // check that after fixing the variables in both matrices the number of free
         // variables is the same

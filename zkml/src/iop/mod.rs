@@ -27,6 +27,8 @@ pub use context::ProverContext;
 pub mod prover;
 pub mod prover_graph;
 pub mod same_poly;
+#[cfg(test)]
+mod soundness;
 pub mod verifier;
 
 /// Contains the additional data produced for each proving chunk, and needed by the verifier
@@ -75,6 +77,24 @@ pub struct ChunkProof<F: PrimeField, PCS: CommitmentScheme> {
     commit: OpeningProof<F, PCS>,
     // data about the proven chunk
     chunk_data: ChunkProofData<F, PCS>,
+}
+
+/// Test-only mutators used by the soundness tests to perturb an otherwise honest proof.
+///
+/// These exist so the proof fields can stay private in production while
+/// `iop::soundness` can still tamper with a single component at a time.
+#[cfg(test)]
+impl<F: PrimeField, PCS: CommitmentScheme> ChunkProof<F, PCS> {
+    pub(crate) fn commit_mut(&mut self) -> &mut OpeningProof<F, PCS> {
+        &mut self.commit
+    }
+}
+
+#[cfg(test)]
+impl<F: PrimeField, PCS: CommitmentScheme> Proof<F, PCS> {
+    pub(crate) fn chunk_proofs_mut(&mut self) -> &mut Vec<ChunkProof<F, PCS>> {
+        &mut self.chunk_proofs
+    }
 }
 
 impl<F, PCS> std::fmt::Debug for ChunkProof<F, PCS>

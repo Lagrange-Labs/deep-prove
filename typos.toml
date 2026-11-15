@@ -8,6 +8,12 @@ extend-identifiers = { "Ein" = "Ein", "EinSum" = "EinSum", "NdArray" = "NdArray"
 [default.extend-words]
 Ein = "Ein"
 arange = "arange"
+# `Splitted*` is established API across the chunking/trace code (SplittedNodesInfo,
+# SplittedIOInfo, splitted_inputs, ...). Left as-is deliberately: the hook runs with
+# `write = true` and only sees staged files, so "correcting" it rewrites the use sites of a
+# commit while leaving the definitions untouched, which does not compile.
+Splitted = "Splitted"
+splitted = "splitted"
 
 [type.json]
 check-file = false

@@ -64,7 +64,7 @@ jobs:
           sudo apt-get install -y xz-utils git-lfs
       - uses: cachix/install-nix-action@v31
         with:
-          nix_path: nixpkgs=channel:nixos-25.11
+          nix_path: nixpkgs=channel:nixos-26.05
 
       - name: Install devenv
         run: nix-env -i devenv -f '<nixpkgs>'
@@ -127,7 +127,7 @@ jobs:
           sudo apt-get install -y xz-utils git-lfs
       - uses: cachix/install-nix-action@v31
         with:
-          nix_path: nixpkgs=channel:nixos-25.11
+          nix_path: nixpkgs=channel:nixos-26.05
       - name: Install devenv
         run: nix-env -i devenv -f '<nixpkgs>'
       - name: Sanity check

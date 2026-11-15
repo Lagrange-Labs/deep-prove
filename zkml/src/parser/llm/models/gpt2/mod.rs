@@ -8,6 +8,7 @@ use crate::{
     },
     tensor::KeyedTensor,
 };
+use tenstore::StorageKey;
 
 use crate::{
     Shape,
@@ -253,7 +254,12 @@ impl ModelLoader<RawSafeTensors> for GPT2 {
             "O(sv)"
         };
         let equation = format!("{input_terms}->{output_terms}");
-        let proj_weights = KeyedTensor::try_from(&embeddings.mat)?;
+        let mut proj_weights = KeyedTensor::try_from(&embeddings.mat)?;
+        // We need to modify the key to avoid conflicts between the embeddings matrix and the final
+        // projection: the embeddings matrix is scaled _after_ parsing the model, but the final
+        // projection is *not* scaled, so in effect these are two different tensors and thus need
+        // to be represented by two different keys.
+        proj_weights.key = StorageKey::from(format!("{}_final_proj", proj_weights.key));
         let final_proj = EinSum::<f32>::new(
             equation,
             vec![Some(proj_weights.into())],
@@ -362,6 +368,53 @@ pub mod tests {
 
         let input = Tensor::new(vec![1].into(), vec![546.0f32])?;
         model.run_float(vec![input], &mut GenStore::default())?;
+        Ok(())
+    }
+
+    /// GPT-2 ties its final projection to the token embedding matrix, but the two are quantized
+    /// into different domains (`Embeddings::quantize_op` uses a 24-bit domain, `EinSum` the
+    /// 12-bit default). They must therefore keep distinct storage keys, since a `CommitmentId` is
+    /// derived from the key: sharing one makes the two differently-scaled tensors collide on a
+    /// single committed polynomial, so the final projection ends up proven against the embedding
+    /// matrix's commitment. The resulting proof only fails later, inside the verifier's sumcheck,
+    /// with nothing pointing back at the cause.
+    #[test]
+    fn test_safe_gpt2_final_proj_key_differs_from_embeddings() -> anyhow::Result<()> {
+        use crate::layers::Layer;
+
+        let raw = RawSafeTensors::from_hugging_face_cached(GPT2_SAFE_MODEL)?;
+        let (model, _md) = GPT2::new().parse(&raw)?;
+
+        let mut embedding_keys = vec![];
+        let mut constant_keys = vec![];
+        for (_id, layer) in model.graph().forward_inners() {
+            match layer {
+                Layer::Embeddings(emb) => {
+                    embedding_keys.push(emb.mat.storage_key().id().to_string())
+                }
+                Layer::EinSum(einsum) => constant_keys.extend(
+                    einsum
+                        .constant_tensors
+                        .iter()
+                        .flatten()
+                        .map(|t| t.storage_key().id().to_string()),
+                ),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            embedding_keys.len(),
+            1,
+            "expected exactly one embeddings layer, found {}",
+            embedding_keys.len()
+        );
+        let embedding_key = &embedding_keys[0];
+        assert!(
+            !constant_keys.contains(embedding_key),
+            "an einsum constant reuses the embeddings storage key {embedding_key:?}; the final \
+             projection must be rekeyed because it is quantized differently"
+        );
         Ok(())
     }
 }

@@ -1676,9 +1676,10 @@ pub(crate) mod test {
 
     use super::Model;
     use crate::{
-        Element, Prover, ScalingStrategy, Shape,
+        Element, IO, Proof, Prover, ScalingStrategy, Shape,
         graph::NodeOutput,
         init_test_logging, init_test_logging_default,
+        iop::context::VerifierContext,
         layers::{
             Layer,
             activation::Activation,
@@ -2150,11 +2151,39 @@ pub(crate) mod test {
         Ok((quantized_model, input_tensors))
     }
 
-    pub(crate) fn prove_quantized_model(
+    /// The pieces of a completed proving run, kept separate so a caller can inspect or perturb
+    /// them before verifying.
+    ///
+    /// `prove_quantized_model` throws all of this away and returns only the output tensors, which
+    /// is all a positive test needs. Soundness tests need to tamper with a proof and then verify
+    /// it, so they need the verifier context and the `IO` alongside the proof.
+    pub(crate) struct ProvenModel {
+        pub(crate) verifier_ctx: VerifierContext<F, Pcs>,
+        pub(crate) proof: Proof<F, Pcs>,
+        pub(crate) io: IO<F>,
+        pub(crate) outputs: Vec<TensorHandle<Element>>,
+    }
+
+    /// Pad, run and prove `model`, returning the proof without verifying it.
+    pub(crate) fn prove_quantized_model_parts(
         model: Model<Element>,
         inputs: Vec<Tensor<Element>>,
         store: &mut GenStore,
-    ) -> anyhow::Result<Vec<TensorHandle<Element>>> {
+    ) -> anyhow::Result<ProvenModel> {
+        prove_quantized_model_parts_with(model, inputs, store, |_| {})
+    }
+
+    /// As `prove_quantized_model_parts`, but `tamper` runs against the prover context after the
+    /// commitments have been computed and before proving starts.
+    ///
+    /// That window is what lets a soundness test corrupt the evaluations the prover opens while
+    /// the verifier still holds the commitment derived from the original data.
+    pub(crate) fn prove_quantized_model_parts_with(
+        model: Model<Element>,
+        inputs: Vec<Tensor<Element>>,
+        store: &mut GenStore,
+        tamper: impl FnOnce(&mut crate::iop::context::ProverContext<'_, F, Pcs>),
+    ) -> anyhow::Result<ProvenModel> {
         let model = pad_model(model)?;
 
         model.describe();
@@ -2162,11 +2191,31 @@ pub(crate) mod test {
         let input_tensors = model.prepare_inputs(inputs).unwrap();
 
         let trace = model.run(input_tensors, store)?;
-        let (prover_ctx, verifier_ctx) = model
+        let (mut prover_ctx, verifier_ctx) = model
             .generate_contexts::<F, Pcs>()
             .expect("Unable to generate contexts");
+        tamper(&mut prover_ctx);
         let outputs = trace.outputs().to_vec();
         let (proof, io) = P::prove(&prover_ctx, trace, &model).expect("unable to generate proof");
+        Ok(ProvenModel {
+            verifier_ctx,
+            proof,
+            io,
+            outputs,
+        })
+    }
+
+    pub(crate) fn prove_quantized_model(
+        model: Model<Element>,
+        inputs: Vec<Tensor<Element>>,
+        store: &mut GenStore,
+    ) -> anyhow::Result<Vec<TensorHandle<Element>>> {
+        let ProvenModel {
+            verifier_ctx,
+            proof,
+            io,
+            outputs,
+        } = prove_quantized_model_parts(model, inputs, store)?;
         verify::<_, T, _>(&verifier_ctx, proof, io)?;
         Ok(outputs)
     }
