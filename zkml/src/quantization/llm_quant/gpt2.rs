@@ -32,6 +32,7 @@ impl FPTransformModel for GPT2 {
             md,
             max_context,
             padding_mode,
+            ignore_eos,
         } = driver;
         let mut norm_adapted_model = GPT2RMSNorm.apply(model)?;
 
@@ -124,6 +125,7 @@ impl FPTransformModel for GPT2 {
             md,
             max_context,
             padding_mode,
+            ignore_eos,
         })
     }
 }

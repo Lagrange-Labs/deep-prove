@@ -329,6 +329,15 @@ enum RunMode {
             requires = "prompt"
         )]
         max_new_tokens: usize,
+
+        /// Ignore the model's EOS token and always generate `--max-new-tokens` tokens (LLM only).
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "inputs",
+            requires = "prompt"
+        )]
+        ignore_eos: bool,
     },
     /// Run a HTTP server and process requests
     LocalApi {

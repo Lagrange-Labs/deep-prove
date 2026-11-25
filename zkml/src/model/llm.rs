@@ -74,6 +74,8 @@ where
     pub verifier_ctx: VerifierContext<F, PCS>,
     pub md: LLMMetadata,
     pub max_context: Option<usize>,
+    /// Whether token generation pursued past EOS
+    pub ignore_eos: bool,
 }
 
 impl<F, PCS> WithMaxContext for LLMVerifierContext<F, PCS>
@@ -129,6 +131,8 @@ where
     pub md: LLMMetadata,
     pub(crate) max_context: Option<usize>,
     pub(crate) padding_mode: PaddingMode,
+    /// If set, generate tokens up to max_window, without stopping on EOS.
+    pub(crate) ignore_eos: bool,
 }
 
 impl<N: TensorTypeParam> Driver<N> {
@@ -165,6 +169,7 @@ impl Driver<f32> {
             md,
             max_context,
             padding_mode: PaddingMode::NoPadding,
+            ignore_eos: false,
         })
     }
 
@@ -208,6 +213,7 @@ impl Driver<f32> {
                 md: self.md,
                 max_context: self.max_context,
                 padding_mode: PaddingMode::Padding,
+                ignore_eos: self.ignore_eos,
             },
             metadata,
         ))
@@ -236,6 +242,7 @@ impl Driver<f32> {
                 md: self.md,
                 max_context: self.max_context,
                 padding_mode: PaddingMode::Padding,
+                ignore_eos: self.ignore_eos,
             },
             metadata,
         ))
@@ -246,6 +253,7 @@ impl Driver<f32> {
         tokeniser: &HFTokenizer,
     ) -> anyhow::Result<(Driver<Element>, ModelMetadata)> {
         let max_context = self.max_context;
+        let ignore_eos = self.ignore_eos;
         let md = self.md.clone();
 
         let llm_inference_observer =
@@ -271,6 +279,7 @@ impl Driver<f32> {
                 md,
                 max_context,
                 padding_mode: PaddingMode::Padding,
+                ignore_eos,
             },
             metadata,
         ))
@@ -290,6 +299,16 @@ where
     /// Sets the `max_context` window for this driver.
     pub fn with_max_context(&mut self, max_context: usize) {
         self.max_context = Some(max_context);
+    }
+
+    /// Returns whether generation ignores the EOS token.
+    pub fn ignore_eos(&self) -> bool {
+        self.ignore_eos
+    }
+
+    /// If set, run the LLM to fill the full window without stopping on EOS.
+    pub fn with_ignore_eos(&mut self, ignore_eos: bool) {
+        self.ignore_eos = ignore_eos;
     }
 
     /// Returns a sequence of `len` random tokens.
@@ -469,13 +488,14 @@ where
         let (tx, rx) = mpsc::sync_channel::<WrappedTensor<N>>(10);
         let stop = Arc::new(AtomicBool::new(false));
         let eos_token: N = self.md.config.eos_token.as_tensor_type_param();
+        let ignore_eos = self.ignore_eos;
         let handle = {
             let stop = Arc::clone(&stop);
             thread::spawn(move || -> anyhow::Result<Vec<N>> {
                 let mut generated_tokens = Vec::with_capacity(max_window);
                 while let Ok(tensor) = rx.recv() {
                     let token = tensor.get_data()[0];
-                    if token == eos_token {
+                    if !ignore_eos && token == eos_token {
                         stop.store(true, Ordering::Relaxed);
                         return Ok(generated_tokens);
                     }
@@ -536,8 +556,13 @@ where
 
             let last_token_tensor = output.deref().clone().flatten_1d().select(0, index)?;
 
-            tx.send(last_token_tensor.clone())
-                .context("Results thread is gone")?;
+            // A send failure means the results thread already matched EOS on a
+            // previous token and returned (dropping its receiver) before this
+            // iteration's `stop` check could observe it; that's a normal stop,
+            // not an error.
+            if tx.send(last_token_tensor.clone()).is_err() {
+                break;
+            }
 
             input_handles =
                 wrapped_tensor_to_handles(&[last_token_tensor], &self.model.graph, store)?;
@@ -690,6 +715,7 @@ impl Driver<Element> {
                 verifier_ctx,
                 md: self.md.clone(),
                 max_context: self.max_context,
+                ignore_eos: self.ignore_eos,
             },
         ))
     }
@@ -714,6 +740,7 @@ impl Driver<Element> {
                 md: self.md.clone(),
                 // The verifier should put itself the max context here
                 max_context: None,
+                ignore_eos: self.ignore_eos,
             },
         ))
     }
@@ -832,18 +859,24 @@ where
             padded_max_len <= max_window.next_power_of_two(),
             "output length is greater than the padded maximum context length"
         );
-        // get the actual output length: could be either `max_window`, or when an eos token is found
-        let eos_token = self.md.config.eos_token;
-        let eos_token_found = output
-            .data()
-            .iter()
-            .take(max_window) // consider only the first max_window tokens
-            .skip(user_input.len() - 1) // the first user_input.len() - 1 are not meaningful
-            .find_position(|token| token.to_element() as usize == usize::from(eos_token));
-        let unpadded_output_len = if let Some(pos) = &eos_token_found {
-            pos.0
-        } else {
+        // get the actual output length: could be either `max_window`, or when an eos token is found.
+        // When `ignore_eos` is set, generation never stopped early, so a vocabulary id that happens
+        // to match the EOS id appearing mid-sequence must not be mistaken for an early stop.
+        let unpadded_output_len = if self.ignore_eos {
             max_window
+        } else {
+            let eos_token = self.md.config.eos_token;
+            let eos_token_found = output
+                .data()
+                .iter()
+                .take(max_window) // consider only the first max_window tokens
+                .skip(user_input.len() - 1) // the first user_input.len() - 1 are not meaningful
+                .find_position(|token| token.to_element() as usize == usize::from(eos_token));
+            if let Some(pos) = &eos_token_found {
+                pos.0
+            } else {
+                max_window
+            }
         };
 
         // 1. verify the proof it self
@@ -966,6 +999,80 @@ mod test {
     #[ignore = "Sequential case covered already by distributed prove test, use this test only when checking performance to ensure sequential proving is used"]
     fn test_llm_driver_prove_gpt2() -> anyhow::Result<()> {
         test_llm_driver_generic_prove_gpt2::<false>()
+    }
+
+    #[test]
+    fn test_llm_driver_ignore_eos_gpt2() -> anyhow::Result<()> {
+        const MAX_CONTEXT: usize = 10;
+        init_test_logging("debug");
+
+        let model_path = file_cache::from_cache(GPT2_Q8_0)?;
+        let (driver, _metadata) = Driver::load_from_model(
+            GPT2::new(),
+            &RawGGUF::new(model_path.clone()),
+            Some(MAX_CONTEXT),
+        )?
+        .into_provable_llm(None)?;
+
+        let sentence = "The sky is";
+        let tokenizer = GPT2::new().load_tokenizer(&RawGGUF::new(model_path))?;
+        let user_tokens = tokenizer.tokenize(sentence);
+        let num_input_tokens = user_tokens.len();
+
+        // The real EOS token isn't guaranteed to appear within MAX_CONTEXT tokens of
+        // continuing "The sky is", so discover a token the model actually generates
+        // and use it as a deterministic stand-in EOS id instead.
+        let mut store = GenStore::default();
+        let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
+        let baseline_trace = driver.run_elements(input_tensor, &mut store)?;
+        let baseline_sentence = baseline_trace.inputs()[0].tensor()?.data().to_vec();
+        assert!(
+            baseline_sentence.len() >= num_input_tokens + 2,
+            "need at least 2 generated tokens for this test, got {}",
+            baseline_sentence.len() - num_input_tokens
+        );
+        let fake_eos = Token::from(baseline_sentence[num_input_tokens + 1].to_usize());
+
+        // With the stand-in EOS and `ignore_eos` left false, generation stops once
+        // that token is produced, well before the full context window.
+        let mut stopping_driver = driver.clone();
+        stopping_driver.md.config.eos_token = fake_eos;
+        let input_tensor = stopping_driver.tokens_to_tensor(&user_tokens)?;
+        let mut store = GenStore::default();
+        let stopped_trace = stopping_driver.run_elements(input_tensor, &mut store)?;
+        let stopped_len = stopped_trace.inputs()[0].tensor()?.data().len();
+        assert!(
+            stopped_len < MAX_CONTEXT,
+            "generation should stop before the full window once the stand-in EOS is hit, got {stopped_len}"
+        );
+
+        // With `ignore_eos` set, generation runs the full window regardless, and the
+        // resulting proof must still verify: the verifier must skip the EOS scan
+        // rather than mistaking the stand-in EOS for an early stop.
+        let mut ignoring_driver = stopping_driver.clone();
+        ignoring_driver.with_ignore_eos(true);
+        let (prover_ctx, verifier_ctx) = ignoring_driver
+            .context::<F, Pcs>()?
+            .with_max_context(MAX_CONTEXT);
+        let input_tensor = ignoring_driver.tokens_to_tensor(&user_tokens)?;
+        let mut store = GenStore::default();
+        let full_trace = ignoring_driver.run_elements(input_tensor, &mut store)?;
+        let full_len = full_trace.inputs()[0].tensor()?.data().len();
+        assert_eq!(
+            full_len, MAX_CONTEXT,
+            "ignore_eos should force generation to the full context window"
+        );
+
+        let chunking_strategy = LLMChunkingStrategy::from((&full_trace, &prover_ctx.model_ctx));
+        let (proof, io) = ignoring_driver.chunked_prove_default_executor(
+            &prover_ctx,
+            full_trace,
+            Some(1),
+            chunking_strategy,
+        )?;
+        verifier_ctx.verify(proof, user_tokens, io)?;
+
+        Ok(())
     }
 
     #[test]

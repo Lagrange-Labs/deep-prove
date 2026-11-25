@@ -49,6 +49,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
         tokenizer,
         config,
         max_new_tokens,
+        ignore_eos,
     } = args
     else {
         unreachable!()
@@ -63,6 +64,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                 LlmModel::Gguf { model_path: model },
                 prompt,
                 max_new_tokens,
+                ignore_eos,
                 tenstore,
             )
             .await
@@ -76,6 +78,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                 },
                 prompt,
                 max_new_tokens,
+                ignore_eos,
                 tenstore,
             )
             .await
@@ -141,6 +144,7 @@ async fn run_one_shot_llm(
     model: LlmModel,
     prompt: Option<String>,
     max_new_tokens: usize,
+    ignore_eos: bool,
     mut tenstore: GenStore,
 ) -> anyhow::Result<()> {
     let request_span = tracing::info_span!("dp_worker_prove_inference", proof_id = %"one-shot-llm");
@@ -154,7 +158,7 @@ async fn run_one_shot_llm(
         user_tokens,
         model_name,
         max_context,
-    } = load_llm_artifacts(model, prompt_tokens, max_new_tokens)?;
+    } = load_llm_artifacts(model, prompt_tokens, max_new_tokens, ignore_eos)?;
 
     let (prover_ctx, verifier_ctx) = driver
         .context::<F, Pcs>()
@@ -222,13 +226,19 @@ fn load_llm_artifacts(
     model: LlmModel,
     prompt: String,
     max_new_tokens: usize,
+    ignore_eos: bool,
 ) -> anyhow::Result<LlmArtifacts> {
     let (names, tokens, tokenizer, driver) = match model {
         LlmModel::Gguf { model_path } => {
             let raw = RawGGUF::new(model_path.clone());
             let model_names = raw.model_metadata()?;
-            let (driver, tokenizer, user_tokens) =
-                build_driver_from_names(model_names.clone(), raw, prompt, max_new_tokens)?;
+            let (driver, tokenizer, user_tokens) = build_driver_from_names(
+                model_names.clone(),
+                raw,
+                prompt,
+                max_new_tokens,
+                ignore_eos,
+            )?;
             (model_names, user_tokens, tokenizer, driver)
         }
         LlmModel::Safetensors {
@@ -242,8 +252,13 @@ fn load_llm_artifacts(
                 config_path.expect("config"),
             );
             let model_names = raw.model_metadata()?;
-            let (driver, tokenizer, user_tokens) =
-                build_driver_from_names(model_names.clone(), raw, prompt, max_new_tokens)?;
+            let (driver, tokenizer, user_tokens) = build_driver_from_names(
+                model_names.clone(),
+                raw,
+                prompt,
+                max_new_tokens,
+                ignore_eos,
+            )?;
             (model_names, user_tokens, tokenizer, driver)
         }
     };
@@ -268,6 +283,7 @@ fn build_driver_from_names<DataFormat: Display>(
     raw: DataFormat,
     prompt: String,
     max_new_tokens: usize,
+    ignore_eos: bool,
 ) -> anyhow::Result<(Driver<Element>, HFTokenizer, Vec<Token>)>
 where
     GPT2: TokenizerLoader<DataFormat>,
@@ -281,18 +297,18 @@ where
             let tokenizer = GPT2::new().load_tokenizer(&raw)?;
             let user_tokens = tokenizer.tokenize(&prompt);
             let max_context = user_tokens.len() + max_new_tokens;
-            let driver = Driver::load_from_model(GPT2::new(), &raw, Some(max_context))?
-                .into_provable_llm(None)?
-                .0;
+            let mut driver = Driver::load_from_model(GPT2::new(), &raw, Some(max_context))?;
+            driver.with_ignore_eos(ignore_eos);
+            let driver = driver.into_provable_llm(None)?.0;
             Ok((driver, tokenizer, user_tokens))
         }
         DetectedModel::Gemma3 => {
             let tokenizer = Gemma3::new().load_tokenizer(&raw)?;
             let user_tokens = tokenizer.tokenize(&prompt);
             let max_context = user_tokens.len() + max_new_tokens;
-            let driver = Driver::load_from_model(Gemma3::new(), &raw, Some(max_context))?
-                .into_provable_llm(None)?
-                .0;
+            let mut driver = Driver::load_from_model(Gemma3::new(), &raw, Some(max_context))?;
+            driver.with_ignore_eos(ignore_eos);
+            let driver = driver.into_provable_llm(None)?.0;
             Ok((driver, tokenizer, user_tokens))
         }
     }
