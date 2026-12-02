@@ -1,20 +1,33 @@
 //! This module implements a prover instance that generates proofs completely
 //! locally, in a one-shot manner. After a successful proof generation, they are
 //! written to a local file.
-use std::{fmt::Display, io::BufWriter, path::PathBuf};
+//!
+//! Proving parameters can either be generated as part of a run, in which case the proof file
+//! carries the verifying key it must be checked against, or generated once by [`setup`] and
+//! reused with `--params`, in which case the key is distributed separately and the proof file
+//! only names the setup it belongs to.
+use std::{
+    ffi::OsString,
+    fmt::Display,
+    fs::File,
+    io::{BufReader, BufWriter},
+    path::{Path, PathBuf},
+};
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use ark_bn254::Bn254;
 use deep_prove::store::MemStore;
 use dp_crypto::arkyper::HyperKZG;
 use memmap2::Mmap;
+use sha2::{Digest, Sha256};
 use tempfile::Builder;
 use tenstore::GenStore;
 use tracing::info;
 use zkml::{
-    Element, Number,
+    Element, Number, ProverContext,
     inputs::Input,
-    model::llm::{Driver, LLMProof, WithMaxContext},
+    model::llm::{Driver, LLMProof, LLMVerifierContext, WithMaxContext},
+    params::ModelId,
     parser::{
         ModelLoader, ModelNameProvider,
         gguf::RawGGUF,
@@ -32,7 +45,7 @@ use zkml::{
     quantization::ScalingStrategyKind,
 };
 
-use crate::{ModelFormat, RunMode};
+use crate::{LlmModelFormat, ModelFormat, RunMode};
 use deep_prove::middleware::llm::LlmOneShotOutput;
 
 type F = ark_bn254::Fr;
@@ -50,6 +63,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
         config,
         max_new_tokens,
         ignore_eos,
+        params,
     } = args
     else {
         unreachable!()
@@ -65,6 +79,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                 prompt,
                 max_new_tokens,
                 ignore_eos,
+                params,
                 tenstore,
             )
             .await
@@ -79,11 +94,105 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                 prompt,
                 max_new_tokens,
                 ignore_eos,
+                params,
                 tenstore,
             )
             .await
         }
     }
+}
+
+/// Generate proving parameters for a model and write both halves to disk, proving nothing.
+pub async fn setup(args: RunMode) -> anyhow::Result<()> {
+    let RunMode::Setup {
+        model,
+        model_format,
+        tokenizer,
+        config,
+        max_context,
+        out,
+    } = args
+    else {
+        unreachable!()
+    };
+
+    let _telemetry_guard = telemetry::setup_logging("deep-prove-worker", false);
+    let span = tracing::info_span!("dp_worker_setup", capacity = max_context);
+    let _entered = span.enter();
+
+    // Refused up front rather than written and rejected later: without a pinned seed the
+    // quantization these parameters commit to cannot be reproduced by the run that loads them.
+    ensure!(
+        zkml::env_rng_seed().is_some(),
+        "RNG_SEED must be set to generate reusable parameters, and set to the same value when \
+         proving; without it quantization calibration is not reproducible"
+    );
+
+    // `--out` is a basename, so what needs to exist is the directory holding it. Created now
+    // rather than at the end: an unusable path should fail before a context is generated, not
+    // after. The filter is for a bare basename, whose parent is the empty path.
+    let (pk_path, vk_path) = (suffixed(&out, "pk"), suffixed(&out, "vk"));
+    if let Some(dir) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating parameter directory {}", dir.display()))?;
+    }
+
+    let model = match model_format {
+        LlmModelFormat::Gguf => LlmModel::Gguf { model_path: model },
+        LlmModelFormat::Safetensors => LlmModel::Safetensors {
+            model_path: model,
+            tokenizer_path: tokenizer,
+            config_path: config,
+        },
+    };
+
+    // `ignore_eos` describes a run, not a setup: the proof file carries the value its run used
+    // and the verifier applies that, so whatever is recorded here is overridden.
+    let artifacts = load_llm_artifacts(&model, None, Capacity::Fixed(max_context), false)?;
+    info!("Generating proving parameters for a context of {max_context} tokens");
+    let (mut prover_ctx, mut verifier_ctx) = artifacts
+        .driver
+        .context::<F, Pcs>()
+        .context("generating contexts for LLM")?;
+
+    let model_id = model.id()?;
+    prover_ctx.setup.model = model_id.clone();
+    verifier_ctx.setup_mut().model = model_id;
+
+    zkml::params::save_prover_context(&pk_path, &prover_ctx)
+        .with_context(|| format!("writing {}", pk_path.display()))?;
+    zkml::params::save_verifier_context(&vk_path, &verifier_ctx)
+        .with_context(|| format!("writing {}", vk_path.display()))?;
+
+    info!(
+        "Wrote proving key to {} and verifying key to {}",
+        pk_path.display(),
+        vk_path.display()
+    );
+    Ok(())
+}
+
+/// Verify a proof file, completing the one-shot workflow without reaching for the CLI.
+pub fn verify(args: RunMode) -> anyhow::Result<()> {
+    let RunMode::Verify { proof, options } = args else {
+        unreachable!()
+    };
+
+    let _telemetry_guard = telemetry::setup_logging("deep-prove-worker", false);
+    let span = tracing::info_span!("dp_worker_verify", proof_path = %proof.display());
+    let _entered = span.enter();
+
+    deep_prove::verify::proof_file(&proof, &options)
+}
+
+/// Append `.{ext}` to a basename, without the extension-replacing behaviour of
+/// [`Path::with_extension`] — `params/gpt2.q8` must become `params/gpt2.q8.pk`, not
+/// `params/gpt2.pk`.
+fn suffixed(base: &Path, ext: &str) -> PathBuf {
+    let mut name = OsString::from(base);
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
 }
 
 async fn run_one_shot_onnx(
@@ -137,7 +246,16 @@ struct LlmArtifacts {
     tokenizer: HFTokenizer,
     user_tokens: Vec<Token>,
     model_name: String,
-    max_context: usize,
+}
+
+/// How the context capacity a model is parsed and quantized at gets decided.
+enum Capacity {
+    /// Exactly this many tokens. Required when reusing saved parameters: they commit to the
+    /// quantization produced at one capacity, so the model has to be re-derived at that one.
+    Fixed(usize),
+    /// Size the context to this run — the prompt plus the tokens it may generate — which is the
+    /// cheapest thing to prove when the parameters are generated for this run alone.
+    FitRun { max_new_tokens: usize },
 }
 
 async fn run_one_shot_llm(
@@ -145,26 +263,71 @@ async fn run_one_shot_llm(
     prompt: Option<String>,
     max_new_tokens: usize,
     ignore_eos: bool,
+    params: Option<PathBuf>,
     mut tenstore: GenStore,
 ) -> anyhow::Result<()> {
     let request_span = tracing::info_span!("dp_worker_prove_inference", proof_id = %"one-shot-llm");
     let _entered = request_span.enter();
     let prompt = prompt.expect("clap enforces --prompt for LLM formats");
 
-    let prompt_tokens = prompt.clone();
+    let capacity = match &params {
+        Some(base) => {
+            let pk_path = suffixed(base, "pk");
+            // Read from the header alone: the evaluations in that file run to gigabytes, and all
+            // that is needed here is the capacity to re-derive the model at.
+            let setup = zkml::params::read_prover_setup_id(&pk_path)
+                .with_context(|| format!("reading {}", pk_path.display()))?;
+            let capacity = setup.capacity.with_context(|| {
+                format!(
+                    "{} was not generated for an LLM: it records no context capacity",
+                    pk_path.display()
+                )
+            })?;
+            info!("Reusing parameters generated for a context of {capacity} tokens");
+            Capacity::Fixed(capacity)
+        }
+        None => Capacity::FitRun { max_new_tokens },
+    };
+
     let LlmArtifacts {
-        driver,
+        mut driver,
         tokenizer,
         user_tokens,
         model_name,
-        max_context,
-    } = load_llm_artifacts(model, prompt_tokens, max_new_tokens, ignore_eos)?;
+    } = load_llm_artifacts(&model, Some(&prompt), capacity, ignore_eos)?;
 
-    let (prover_ctx, verifier_ctx) = driver
-        .context::<F, Pcs>()
-        .context("generating contexts for LLM")?
-        .with_max_context(max_context);
+    // The window this run needs, which may be shorter than the capacity the parameters cover.
+    let window = user_tokens.len() + max_new_tokens;
+    let model_id = model.id()?;
 
+    let (prover_ctx, verifier_ctx): (ProverContext<F, Pcs>, Option<LLMVerifierContext<F, Pcs>>) =
+        match &params {
+            Some(base) => {
+                // Taken before the window is narrowed below: the driver reports the capacity it
+                // was built at through its own context window, which that call overwrites.
+                let run_setup = driver.setup_id::<Pcs>().with_model(model_id.clone());
+                let pk_path = suffixed(base, "pk");
+                let prover_ctx = zkml::params::load_prover_context(&pk_path)
+                    .with_context(|| format!("loading {}", pk_path.display()))?;
+                prover_ctx
+                    .setup
+                    .check_compatible(&run_setup)
+                    .with_context(|| pk_path.display().to_string())?;
+                prover_ctx.setup.check_window(window)?;
+                (prover_ctx, None)
+            }
+            None => {
+                let (mut prover_ctx, mut verifier_ctx) = driver
+                    .context::<F, Pcs>()
+                    .context("generating contexts for LLM")?
+                    .with_max_context(window);
+                prover_ctx.setup.model = model_id.clone();
+                verifier_ctx.setup_mut().model = model_id;
+                (prover_ctx, Some(verifier_ctx))
+            }
+        };
+
+    driver.with_max_context(window);
     let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
     let trace = driver.run_elements(input_tensor, &mut tenstore)?;
     let (proof, io) = driver.prove(&prover_ctx, trace.clone())?;
@@ -183,14 +346,16 @@ async fn run_one_shot_llm(
         .unwrap_or_default();
     let llm_response = tokenizer.detokenize(&final_tokens);
 
-    info!("LLM response: {}", llm_response);
-
+    let carries_key = verifier_ctx.is_some();
     let output = LlmOneShotOutput {
         model_name,
         prompt,
         tokens: user_tokens,
         llm_response: Some(llm_response),
         proof: llm_proof,
+        max_context: window,
+        ignore_eos,
+        setup: prover_ctx.setup.clone(),
         verifier: verifier_ctx,
     };
 
@@ -200,13 +365,21 @@ async fn run_one_shot_llm(
         .rand_bytes(10)
         .disable_cleanup(true)
         .tempfile_in(std::env::current_dir().unwrap_or("./".into()))?;
-    bincode::serde::encode_into_std_write(&output, file.as_file_mut(), bincode::config::standard())
-        .context("encoding and writing proof")?;
+    output
+        .encode_into(file.as_file_mut())
+        .context("writing proof")?;
 
     info!(
         "Successfully generated LLM proof at {}",
         file.path().display()
     );
+    if !carries_key {
+        info!(
+            "The proof does not carry a verifying key; verify it with \
+             `deep-prove-cli verify {} --vk <params>.vk`",
+            file.path().display()
+        );
+    }
     Ok(())
 }
 
@@ -222,23 +395,54 @@ enum LlmModel {
     },
 }
 
+impl LlmModel {
+    /// Identify this model by name and content.
+    ///
+    /// The label is the file name rather than the whole path, so the same weights reached through
+    /// a different directory still match; the digest is what actually pins them. For safetensors
+    /// the config is folded in too, since it decides the shapes the parameters commit to.
+    fn id(&self) -> anyhow::Result<ModelId> {
+        let (path, extra) = match self {
+            LlmModel::Gguf { model_path } => (model_path, None),
+            LlmModel::Safetensors {
+                model_path,
+                config_path,
+                ..
+            } => (model_path, config_path.as_ref()),
+        };
+        let label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let files = std::iter::once(path.as_path()).chain(extra.map(|p| p.as_path()));
+        Ok(ModelId::hashed(label, digest_of(files)?))
+    }
+}
+
+/// SHA-256 over the contents of `paths`, in order. Streamed, because model files are large.
+fn digest_of<'a>(paths: impl Iterator<Item = &'a Path>) -> anyhow::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    for path in paths {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        std::io::copy(&mut BufReader::new(file), &mut hasher)
+            .with_context(|| format!("hashing {}", path.display()))?;
+    }
+    Ok(hasher.finalize().into())
+}
+
 fn load_llm_artifacts(
-    model: LlmModel,
-    prompt: String,
-    max_new_tokens: usize,
+    model: &LlmModel,
+    prompt: Option<&str>,
+    capacity: Capacity,
     ignore_eos: bool,
 ) -> anyhow::Result<LlmArtifacts> {
     let (names, tokens, tokenizer, driver) = match model {
         LlmModel::Gguf { model_path } => {
             let raw = RawGGUF::new(model_path.clone());
             let model_names = raw.model_metadata()?;
-            let (driver, tokenizer, user_tokens) = build_driver_from_names(
-                model_names.clone(),
-                raw,
-                prompt,
-                max_new_tokens,
-                ignore_eos,
-            )?;
+            let (driver, tokenizer, user_tokens) =
+                build_driver_from_names(model_names.clone(), raw, prompt, capacity, ignore_eos)?;
             (model_names, user_tokens, tokenizer, driver)
         }
         LlmModel::Safetensors {
@@ -248,17 +452,12 @@ fn load_llm_artifacts(
         } => {
             let raw = RawSafeTensors::new(
                 model_path.clone(),
-                tokenizer_path.expect("tokenizer"),
-                config_path.expect("config"),
+                tokenizer_path.clone().expect("tokenizer"),
+                config_path.clone().expect("config"),
             );
             let model_names = raw.model_metadata()?;
-            let (driver, tokenizer, user_tokens) = build_driver_from_names(
-                model_names.clone(),
-                raw,
-                prompt,
-                max_new_tokens,
-                ignore_eos,
-            )?;
+            let (driver, tokenizer, user_tokens) =
+                build_driver_from_names(model_names.clone(), raw, prompt, capacity, ignore_eos)?;
             (model_names, user_tokens, tokenizer, driver)
         }
     };
@@ -267,22 +466,20 @@ fn load_llm_artifacts(
         .first()
         .cloned()
         .unwrap_or_else(|| "unknown".to_string());
-    let max_context = tokens.len() + max_new_tokens;
 
     Ok(LlmArtifacts {
         driver,
         tokenizer,
         user_tokens: tokens,
         model_name,
-        max_context,
     })
 }
 
 fn build_driver_from_names<DataFormat: Display>(
     model_names: Vec<String>,
     raw: DataFormat,
-    prompt: String,
-    max_new_tokens: usize,
+    prompt: Option<&str>,
+    capacity: Capacity,
     ignore_eos: bool,
 ) -> anyhow::Result<(Driver<Element>, HFTokenizer, Vec<Token>)>
 where
@@ -292,26 +489,42 @@ where
     Gemma3: ModelLoader<DataFormat, Metadata = LLMMetadata>,
 {
     let loader = detect_llm(&model_names)?;
+    // The tokenizer comes first either way: with `Capacity::FitRun` the prompt decides the
+    // capacity, and the capacity has to be known before the model is parsed.
     match loader {
         DetectedModel::Gpt2 => {
             let tokenizer = GPT2::new().load_tokenizer(&raw)?;
-            let user_tokens = tokenizer.tokenize(&prompt);
-            let max_context = user_tokens.len() + max_new_tokens;
-            let mut driver = Driver::load_from_model(GPT2::new(), &raw, Some(max_context))?;
+            let user_tokens = tokenize(&tokenizer, prompt);
+            let capacity = capacity.resolve(user_tokens.len());
+            let mut driver = Driver::load_from_model(GPT2::new(), &raw, Some(capacity))?;
             driver.with_ignore_eos(ignore_eos);
             let driver = driver.into_provable_llm(None)?.0;
             Ok((driver, tokenizer, user_tokens))
         }
         DetectedModel::Gemma3 => {
             let tokenizer = Gemma3::new().load_tokenizer(&raw)?;
-            let user_tokens = tokenizer.tokenize(&prompt);
-            let max_context = user_tokens.len() + max_new_tokens;
-            let mut driver = Driver::load_from_model(Gemma3::new(), &raw, Some(max_context))?;
+            let user_tokens = tokenize(&tokenizer, prompt);
+            let capacity = capacity.resolve(user_tokens.len());
+            let mut driver = Driver::load_from_model(Gemma3::new(), &raw, Some(capacity))?;
             driver.with_ignore_eos(ignore_eos);
             let driver = driver.into_provable_llm(None)?.0;
             Ok((driver, tokenizer, user_tokens))
         }
     }
+}
+
+impl Capacity {
+    /// The capacity to parse and quantize the model at, given the prompt's length.
+    fn resolve(&self, prompt_len: usize) -> usize {
+        match self {
+            Capacity::Fixed(capacity) => *capacity,
+            Capacity::FitRun { max_new_tokens } => prompt_len + max_new_tokens,
+        }
+    }
+}
+
+fn tokenize(tokenizer: &HFTokenizer, prompt: Option<&str>) -> Vec<Token> {
+    prompt.map(|p| tokenizer.tokenize(p)).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy)]

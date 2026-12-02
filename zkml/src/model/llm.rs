@@ -35,6 +35,7 @@ use crate::{
     },
     number::Number,
     padding::PaddingMode,
+    params::SetupId,
     parser::{
         PipelineConfig, default_pipeline_config,
         llm::{Token, models::LLMModelLoader},
@@ -98,6 +99,24 @@ where
     /// Sets the `max_context` window for this context.
     fn with_max_context(self, max_context: usize) -> Self {
         (self.0, self.1.with_max_context(max_context))
+    }
+}
+
+impl<F, PCS> LLMVerifierContext<F, PCS>
+where
+    F: PrimeField,
+    PCS: CommitmentScheme,
+{
+    /// What this verifying key was generated from. Verifying a proof against a separately
+    /// distributed key goes through here.
+    pub fn setup(&self) -> &SetupId {
+        &self.verifier_ctx.setup
+    }
+
+    /// Mutable access to the same, for stamping the model identity: generating a context does not
+    /// reveal the file the weights were read from, so whoever opened it fills that in.
+    pub fn setup_mut(&mut self) -> &mut SetupId {
+        &mut self.verifier_ctx.setup
     }
 }
 
@@ -294,6 +313,16 @@ where
     /// Returns the current `max_context` window, if set.
     pub fn max_context(&self) -> Option<usize> {
         self.max_context
+    }
+
+    /// The context capacity this driver was parsed and calibrated for.
+    ///
+    /// This is the number that was fed to `with_max_context_length` when the model was loaded,
+    /// and the length of the representative sequence quantization calibrated on, so proving
+    /// parameters are only valid for a driver reporting the same value. A run may use a shorter
+    /// window than this (set with [`Self::with_max_context`]), but not a different capacity.
+    pub fn context_capacity(&self) -> usize {
+        self.max_context.unwrap_or(self.md.context_length())
     }
 
     /// Sets the `max_context` window for this driver.
@@ -683,6 +712,17 @@ where
 }
 
 impl Driver<Element> {
+    /// The identity of the proving parameters this driver generates — and, equally, the identity
+    /// of the parameters it can reuse.
+    ///
+    /// Cheap and side-effect free: it reads the driver's own shapes and capacity plus the process
+    /// environment, generating nothing. That is what lets a prove run that loads saved parameters
+    /// check them against what it is about to prove, which generating a context to compare
+    /// against would defeat the point of.
+    pub fn setup_id<PCS: CommitmentScheme>(&self) -> SetupId {
+        SetupId::current::<PCS>(self.model.input_shapes()).with_capacity(self.context_capacity())
+    }
+
     /// Compute the set of contexts necessary for all the possible input shapes of the LLM.
     /// It returns a `HashMap` which associates a given context to the maximum polynomial size supported
     /// by that context. The proper context to be used for a given input size `input_len` is found in the
@@ -706,9 +746,14 @@ impl Driver<Element> {
         let max_input_length = max_input_shapes[0].numel();
         ensure!(max_input_length.is_power_of_two());
 
-        let (prover_ctx, verifier_ctx) = self
+        let (mut prover_ctx, mut verifier_ctx) = self
             .model
             .generate_contexts_for_input_shapes(max_input_shapes)?;
+        // The model's own shapes say `[1]` — tokens are fed one at a time — so the capacity the
+        // parameters are tied to is the driver's, and only the driver knows it.
+        let setup = self.setup_id::<PCS>();
+        prover_ctx.setup = setup.clone();
+        verifier_ctx.setup = setup;
         Ok((
             prover_ctx,
             LLMVerifierContext {
@@ -732,7 +777,11 @@ impl Driver<Element> {
             "Generating context for model with {} layers",
             self.model.graph.node_count()
         );
-        let (prover_ctx, verifier_ctx) = self.model.generate_contexts()?;
+        let (mut prover_ctx, mut verifier_ctx) = self.model.generate_contexts()?;
+        // See `compute_all_contexts`: the capacity has to come from the driver.
+        let setup = self.setup_id::<PCS>();
+        prover_ctx.setup = setup.clone();
+        verifier_ctx.setup = setup;
         Ok((
             prover_ctx,
             LLMVerifierContext {
@@ -913,7 +962,7 @@ where
 #[cfg(test)]
 mod test {
     use crate::{
-        Number, init_test_logging,
+        Number, Shape, init_test_logging,
         iop::{ProverContext, chunking::LLMChunkingStrategy},
         model::{
             llm::{Driver, LLMVerifierContext, WithMaxContext},
@@ -1093,6 +1142,36 @@ mod test {
             bincode::serde::decode_from_slice(&pctx, bincode::config::standard())?;
         let pctx2 = bincode::serde::encode_to_vec(&deser_prover_ctx, bincode::config::standard())?;
         assert_eq!(pctx, pctx2);
+        Ok(())
+    }
+
+    /// Proving parameters are only valid for the capacity they were built at — calibration runs
+    /// over a sequence of that length — so the identity stamped on them has to record it. It
+    /// cannot be recovered from the model's own shapes, which say `[1]` for every LLM.
+    #[test]
+    fn test_llm_setup_id_records_the_capacity() -> anyhow::Result<()> {
+        const CAPACITY: usize = 10;
+        let model_path = file_cache::from_cache("gpt2.Q2_K.gguf")?;
+        let (driver, _metadata) =
+            Driver::load_from_model(GPT2::new(), &RawGGUF::new(model_path), Some(CAPACITY))?
+                .into_provable_llm(None)?;
+
+        let setup = driver.setup_id::<Pcs>();
+        assert_eq!(setup.input_shapes, vec![Shape::from(vec![1usize])]);
+        assert_eq!(setup.capacity, Some(CAPACITY));
+
+        // Parameters built for another window are refused rather than silently reused.
+        let other_capacity = setup.clone().with_capacity(CAPACITY * 2);
+        let err = other_capacity
+            .check_compatible(&setup)
+            .expect_err("parameters for another capacity must be refused")
+            .to_string();
+        assert!(err.contains("context capacity"), "{err}");
+
+        // Within one capacity, any shorter window is fine; a longer one is not.
+        setup.check_window(CAPACITY)?;
+        setup.check_window(CAPACITY - 2)?;
+        assert!(setup.check_window(CAPACITY + 1).is_err());
         Ok(())
     }
 

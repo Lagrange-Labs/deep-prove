@@ -284,9 +284,18 @@ pub fn rng_from_env_or_random() -> StdRng {
 
 /// Get a seed from env var or generate a random one
 pub fn seed_from_env_or_rng() -> u64 {
+    env_rng_seed().unwrap_or_else(rand::random::<u64>)
+}
+
+/// The seed pinned by `RNG_SEED`, or `None` when it is unset.
+///
+/// Reproducibility of quantization hangs on this being set — see [`crate::params`] — so anything
+/// recording how a set of proving parameters was produced needs to tell "seeded with 42" apart
+/// from "seeded from system entropy, and therefore not reproducible".
+pub fn env_rng_seed() -> Option<u64> {
     env::var("RNG_SEED")
+        .ok()
         .map(|val| u64::from_str(&val).expect("RNG_SEED must be a u64"))
-        .unwrap_or_else(|_| rand::random::<u64>())
 }
 
 #[cfg(test)]

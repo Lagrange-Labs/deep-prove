@@ -8,6 +8,7 @@ use crate::{
     },
     lookup::{context::LookupContext, table::Table},
     model::{Model, ModelCtx, trace::SplittedNodesInfo},
+    params::SetupId,
     poly_commit::context::{CommitmentProverCtx, CommitmentVerifierCtx, GlobalCommitmentContext},
     rng_from_env_or_random,
     tensor::CommitmentId,
@@ -34,6 +35,9 @@ use utils::Metrics;
     deserialize = "F: ark_serialize::CanonicalDeserialize"
 ))]
 pub struct ProverContext<'a, F: PrimeField, PCS: CommitmentScheme> {
+    /// What this context was generated from, so that a run reusing a saved one can be told it
+    /// does not match before the mismatch turns into a missing lookup table.
+    pub setup: SetupId,
     /// Information about each steps of the model. That's the information that the verifier
     /// needs to know from the setup to avoid the prover being able to cheat.
     /// in REVERSED order already since proving goes from last layer to first layer.
@@ -73,6 +77,10 @@ impl<'a, F: PrimeField, PCS: CommitmentScheme<Field = F>> ProverContext<'a, F, P
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct VerifierContext<F: PrimeField, PCS: CommitmentScheme> {
+    /// What this context was generated from: which model, at which capacity, under which bit
+    /// length and seed. A verifier handed a proof and a separately distributed verifying key uses
+    /// it to reject a mismatched pair up front.
+    pub setup: SetupId,
     /// Information about each steps of the model. That's the information that the verifier
     /// needs to know from the setup to avoid the prover being able to cheat.
     /// in REVERSED order already since proving goes from last layer to first layer.
@@ -218,16 +226,21 @@ impl Model<Element> {
             .collect();
         let span = info_span!("zkml_generate_contexts", inputs = input_shapes.len());
         let _guard = span.enter();
+        // Recorded unpadded, as the model declares them: that is what a later run comparing its
+        // own identity against these contexts will have to hand.
+        let setup = SetupId::current::<PCS>(self.input_shapes());
         let (step_info, commitment_ctx, lookup) = self.build_global_context_data(&input_shapes)?;
         let (prover_ctx, verifier_ctx) = commitment_ctx.generate_contexts()?;
 
         let prover_ctx = ProverContext {
+            setup: setup.clone(),
             model_ctx: step_info.clone(),
             commitment_ctx: prover_ctx,
             lookup: lookup.clone(),
         };
 
         let verifier_ctx = VerifierContext {
+            setup,
             model: step_info,
             commitment_ctx: verifier_ctx,
             lookup,
@@ -253,17 +266,20 @@ impl Model<Element> {
         );
         let _guard = span.enter();
         debug!("Building global context");
+        let setup = SetupId::current::<PCS>(input_shapes.clone());
         let (steps_info, commitment_ctx, lookup) = self.build_global_context_data(&input_shapes)?;
         debug!("Built global context");
         debug!("Building all contexts");
         let (commit_prover_ctx, commit_verifier_ctx) = commitment_ctx.generate_contexts()?;
         let prover_context = ProverContext {
+            setup: setup.clone(),
             model_ctx: steps_info.clone(),
             commitment_ctx: commit_prover_ctx,
             lookup: lookup.clone(),
         };
 
         let verifier_context = VerifierContext {
+            setup,
             model: steps_info,
             commitment_ctx: commit_verifier_ctx,
             lookup,

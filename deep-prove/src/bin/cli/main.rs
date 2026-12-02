@@ -1,14 +1,8 @@
-use anyhow::{Context, bail};
-use base64::{Engine, prelude::BASE64_STANDARD};
-use bincode::serde::decode_from_slice;
-use clap::{Parser, Subcommand, ValueEnum};
-use deep_prove::middleware::{
-    llm::LlmOneShotOutput,
-    v1::{DeepProveRequest as DeepProveRequestV1, LlmOutput, Output},
-};
+use clap::{Parser, Subcommand};
+use deep_prove::{middleware::v1::DeepProveRequest as DeepProveRequestV1, verify::VerifyOptions};
 use redact::Secret;
-use std::{fs, path::PathBuf};
-use tracing::{info, info_span};
+use std::path::PathBuf;
+use tracing::info_span;
 use url::Url;
 
 mod local;
@@ -66,6 +60,9 @@ enum Executor {
         /// The file containing the proof to verify.
         #[arg()]
         proof: PathBuf,
+
+        #[command(flatten)]
+        options: VerifyOptions,
     },
 }
 
@@ -167,77 +164,9 @@ async fn main() -> anyhow::Result<()> {
             let _span = info_span!("dp_cli_local_api").entered();
             local::connect(local_config).await
         }
-        Executor::Verify { proof } => {
+        Executor::Verify { proof, options } => {
             let _span = info_span!("dp_cli_verify", proof_path = %proof.display()).entered();
-            verify_proof(proof)
+            deep_prove::verify::proof_file(&proof, &options)
         }
     }
-}
-
-#[derive(Copy, Clone, ValueEnum)]
-pub enum ProofFormat {
-    Bincode,
-    Postcard,
-}
-
-fn verify_proof(proof: PathBuf) -> anyhow::Result<()> {
-    let bytes = fs::read(&proof)
-        .with_context(|| format!("failed to read proof file `{}`", proof.display()))?;
-
-    let format = match proof
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("postcard" | "pc") => ProofFormat::Postcard,
-        Some("bin") => ProofFormat::Bincode,
-        Some(other) => bail!(
-            "unknown proof file extension '.{other}'. Supported extensions: .postcard, .pc, .bin"
-        ),
-        None => {
-            bail!("proof file has no extension. Supported extensions: .postcard, .pc, .bin")
-        }
-    };
-
-    let result = match format {
-        ProofFormat::Postcard => {
-            let bytes = BASE64_STANDARD
-                .decode(&bytes)
-                .context("decoding base64-encoded proof")?;
-            if let Ok(output) = postcard::from_bytes::<Output>(&bytes) {
-                info!("verifying ONNX proof (postcard)",);
-                output.proof.verify()
-            } else if let Ok(outputs) = postcard::from_bytes::<Vec<LlmOutput>>(&bytes) {
-                info!(
-                    "verifying LLM proof (postcard) with {} outputs",
-                    outputs.len()
-                );
-                outputs.into_iter().try_fold((), |_, o| o.proof.verify())
-            } else {
-                bail!("failed to deserialize proof as either ONNX or LLM format")
-            }
-        }
-        ProofFormat::Bincode => {
-            let (llm, _) =
-                decode_from_slice::<LlmOneShotOutput, _>(&bytes, bincode::config::standard())
-                    .context("deserializing LLM proof (bincode)")?;
-
-            info!(
-                "verifying LLM proof for model {} with prompt {:?}",
-                llm.model_name, llm.prompt
-            );
-            if let Some(text) = &llm.llm_response {
-                info!("LLM response: {}", text);
-            }
-
-            llm.verifier
-                .verify(llm.proof.proof, llm.tokens, llm.proof.io)
-        }
-    };
-
-    if result.is_ok() {
-        info!("Proof verified successfully");
-    }
-    result
 }

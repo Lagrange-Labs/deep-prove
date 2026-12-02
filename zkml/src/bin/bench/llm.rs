@@ -1,6 +1,4 @@
-use std::{fs::File, io::Write};
-
-use anyhow::bail;
+use anyhow::{Context, bail, ensure};
 use ark_bn254::Bn254;
 use clap::{ArgGroup, Parser, ValueEnum, builder::ArgPredicate};
 #[cfg(not(feature = "cuda"))]
@@ -19,6 +17,7 @@ use zkml::{
         exec_graph::InferenceEngine,
         llm::{Driver, LLMVerifierContext, WithMaxContext},
     },
+    params::ModelId,
     parser::{
         file_cache,
         gguf::RawGGUF,
@@ -223,23 +222,48 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    // What this run needs of its parameters, derived before any of them are loaded: which model,
+    // at which capacity, under which bit length and seed.
+    let model_id = ModelId::labelled(
+        args.gguf
+            .clone()
+            .or_else(|| args.hf.clone())
+            .unwrap_or_else(|| args.model.to_string()),
+    );
+    let run_setup = driver.setup_id::<Pcs>().with_model(model_id.clone());
+
     let (prover_ctx, mut verifier_ctx) = if let Some(ref params) = args.load_params {
         info!("Loading proving contexts from {params}.pk and {params}.vk...");
         // Mapped rather than decoded: the committed polynomials dominate the file, and reading it
         // into a `Vec<u8>` before decoding would allocate them twice over.
-        let prover_ctx = zkml::params::load_prover_context(format!("{params}.pk"))?;
-        let verifier_ctx = bincode::serde::decode_from_slice(
-            &std::fs::read(format!("{params}.vk"))?,
-            bincode::config::standard(),
-        )?
-        .0;
+        let prover_ctx: ProverContext<F, Pcs> =
+            zkml::params::load_prover_context(format!("{params}.pk"))?;
+        let verifier_ctx: LLMVerifierContext<F, Pcs> =
+            zkml::params::load_verifier_context(format!("{params}.vk"))?;
+        // Before proving, not after: a mismatch here otherwise surfaces minutes later as a
+        // missing lookup table or a failed sumcheck, neither of which names the cause.
+        prover_ctx
+            .setup
+            .check_compatible(&run_setup)
+            .with_context(|| format!("{params}.pk"))?;
+        // The two halves of one setup, so identical rather than merely compatible: a `.vk` from a
+        // different generation commits to different polynomials and could not verify anyway.
+        ensure!(
+            verifier_ctx.setup() == &prover_ctx.setup,
+            "{params}.vk was not generated alongside {params}.pk"
+        );
         // set to 0 since we're not spending any time generating it
         premeasure.r(HEADER_CONTEXT_GENERATION, || 0);
         (prover_ctx, verifier_ctx)
     } else {
         info!("Generating proving contexts...");
-        let (prover_ctx, verifier_ctx): (ProverContext<F, Pcs>, LLMVerifierContext<F, Pcs>) =
-            premeasure.r(HEADER_CONTEXT_GENERATION, || driver.context())?;
+        let (mut prover_ctx, mut verifier_ctx): (
+            ProverContext<F, Pcs>,
+            LLMVerifierContext<F, Pcs>,
+        ) = premeasure.r(HEADER_CONTEXT_GENERATION, || driver.context())?;
+        // Both halves, so the `.pk` and the `.vk` beside it agree on which model they are for.
+        prover_ctx.setup.model = model_id.clone();
+        verifier_ctx.setup_mut().model = model_id;
         (prover_ctx, verifier_ctx)
     };
 
@@ -247,13 +271,15 @@ fn main() -> anyhow::Result<()> {
         if args.load_params.is_some() {
             bail!("Cannot save parameters if loading parameters is also specified");
         }
+        if run_setup.rng_seed.is_none() {
+            warn!(
+                "RNG_SEED is unset, so quantization calibration is not reproducible and these \
+                 parameters will be rejected when loaded; set RNG_SEED to save reusable ones"
+            );
+        }
         info!("Saving proving contexts to {save_params}.pk and {save_params}.vk...");
         zkml::params::save_prover_context(format!("{save_params}.pk"), &prover_ctx)?;
-        let mut io = File::create(format!("{save_params}.vk"))?;
-        io.write_all(&bincode::serde::encode_to_vec(
-            &verifier_ctx,
-            bincode::config::standard(),
-        )?)?;
+        zkml::params::save_verifier_context(format!("{save_params}.vk"), &verifier_ctx)?;
     }
 
     for (user_prompt, max_ctx) in sequence {
@@ -263,6 +289,7 @@ fn main() -> anyhow::Result<()> {
         measure::set(HEADER_MAX_CONTEXT, max_ctx.to_string());
         measure::set(HEADER_MIN_USER_LEN, user_prompt.to_string());
 
+        verifier_ctx.setup().check_window(max_ctx)?;
         driver.with_max_context(max_ctx);
         let user_tokens = driver.random_sequence(user_prompt);
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;

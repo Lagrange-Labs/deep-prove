@@ -161,17 +161,25 @@ The proving context (`pk` / `vk`) is the most expensive one-off step. Save it to
 
 ```bash
 # First run: generate and save
-cargo run --release --bin bench-llm -- \
+RNG_SEED=42 cargo run --release --bin bench-llm -- \
   --model gpt2 --hf openai-community/gpt2 --sequence 64 \
   --save_params setup
 
 # Subsequent runs: skip context generation
-cargo run --release --bin bench-llm -- \
+RNG_SEED=42 cargo run --release --bin bench-llm -- \
   --model gpt2 --hf openai-community/gpt2 --sequence 64 \
   --load_params setup
 ```
 
 This writes/reads `setup.pk` and `setup.vk` in the current directory.
+
+`RNG_SEED` is required, and must be the same for both runs. Saved parameters commit to one
+particular quantization of the model, and quantization calibration draws randomness — without a
+pinned seed the reloading run re-derives a differently calibrated model, whose lookup tables the
+saved context knows nothing about.
+
+A run may use a shorter context window than the parameters were generated for, but not a longer
+one, and not a different capacity: `--max-context` must match what was saved.
 
 ### 7. Higher-accuracy mode
 

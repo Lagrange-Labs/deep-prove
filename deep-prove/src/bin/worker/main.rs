@@ -6,6 +6,7 @@ use deep_prove::{
         v2::Provable,
     },
     store::{self, Store},
+    verify::VerifyOptions,
 };
 use std::path::PathBuf;
 use tenstore::GenStore;
@@ -200,9 +201,9 @@ struct Args {
     #[command(subcommand)]
     run_mode: RunMode,
 
-    /// Tensor store kind.
-    #[arg(long, env, value_enum, required = true)]
-    tensor_store: TenStoreKind,
+    /// Tensor store kind. Required by every mode that runs inference; `setup` does not.
+    #[arg(long, env, value_enum)]
+    tensor_store: Option<TenStoreKind>,
 
     /// Tensor store in-memory cache size in bytes; defaults to 1 MiB.
     #[arg(long, env, default_value = "1048576")]
@@ -274,6 +275,45 @@ enum RunMode {
         #[command(flatten)]
         s3_args: S3Args,
     },
+    /// Generate reusable proving parameters for a model, without proving anything.
+    ///
+    /// Writes `<out>.pk` (kept by the prover) and `<out>.vk` (handed to whoever verifies).
+    /// `RNG_SEED` must be set, and set to the same value when proving: the parameters commit to
+    /// one particular quantization of the model, and calibrating it draws randomness.
+    Setup {
+        /// The model to generate parameters for.
+        #[arg(short = 'm', long = "model", required = true)]
+        model: PathBuf,
+
+        /// Format of the supplied model; currently supported: gguf, safetensors.
+        #[arg(long, value_enum, required = true)]
+        model_format: LlmModelFormat,
+
+        /// Path to tokenizer.json (required for safetensors).
+        #[arg(
+            long,
+            required_if_eq("model_format", "safetensors"),
+            requires = "config"
+        )]
+        tokenizer: Option<PathBuf>,
+
+        /// Path to config.json (required for safetensors).
+        #[arg(
+            long,
+            required_if_eq("model_format", "safetensors"),
+            requires = "tokenizer"
+        )]
+        config: Option<PathBuf>,
+
+        /// The context capacity, in tokens, to generate parameters for. A run may use any window
+        /// up to this, but must ask for this same capacity.
+        #[arg(long, required = true)]
+        max_context: usize,
+
+        /// Basename of the parameter files to write, e.g. `--out params/gpt2-64`.
+        #[arg(long, required = true)]
+        out: PathBuf,
+    },
     /// Prove inference on local files
     #[command()]
     OneShot {
@@ -291,7 +331,7 @@ enum RunMode {
             short = 'i',
             long,
             required_if_eq("model_format", "onnx"),
-            conflicts_with_all = ["prompt", "tokenizer", "config", "max_new_tokens"]
+            conflicts_with_all = ["prompt", "tokenizer", "config", "max_new_tokens", "params"]
         )]
         inputs: Option<PathBuf>,
 
@@ -338,6 +378,24 @@ enum RunMode {
             requires = "prompt"
         )]
         ignore_eos: bool,
+
+        /// Basename of parameters written by `setup`, e.g. `--params params/gpt2-64`. Reuses
+        /// them instead of generating a context, and leaves the verifying key out of the proof:
+        /// verify with `deep-prove-cli verify <proof> --vk <params>.vk`.
+        #[arg(long, conflicts_with = "inputs")]
+        params: Option<PathBuf>,
+    },
+    /// Verify a proof file, so that a one-shot workflow needs no other binary.
+    ///
+    /// Takes the proofs written by `one-shot`, as well as proofs fetched from a gateway. Same
+    /// behaviour as `deep-prove-cli verify`.
+    Verify {
+        /// The file containing the proof to verify.
+        #[arg()]
+        proof: PathBuf,
+
+        #[command(flatten)]
+        options: VerifyOptions,
     },
     /// Run a HTTP server and process requests
     LocalApi {
@@ -365,29 +423,45 @@ async fn main() -> anyhow::Result<()> {
         store_server_addr,
     } = Args::parse();
 
-    let tenstore = match tensor_store {
-        TenStoreKind::Temporary => GenStore::new_temporary(store_cache_size),
-        TenStoreKind::Local => GenStore::new_local(
-            store_root_dir.context("Must specify cache dir for local store")?,
-            store_cache_size,
-        ),
-        TenStoreKind::Remote => GenStore::new_remote(
-            store_root_dir.context("Must specify cache dir for local store")?,
-            store_cache_size,
-            store_server_addr.context("Must specify server address for remote store")?,
-        ),
-    }?;
+    // Built lazily: `setup` generates parameters without running inference, so it has no use for
+    // a tensor store and should not demand one be configured.
+    let tenstore = || -> anyhow::Result<GenStore> {
+        Ok(
+            match tensor_store.context("Must specify --tensor-store for this mode")? {
+                TenStoreKind::Temporary => GenStore::new_temporary(store_cache_size),
+                TenStoreKind::Local => GenStore::new_local(
+                    store_root_dir.context("Must specify cache dir for local store")?,
+                    store_cache_size,
+                ),
+                TenStoreKind::Remote => GenStore::new_remote(
+                    store_root_dir.context("Must specify cache dir for local store")?,
+                    store_cache_size,
+                    store_server_addr.context("Must specify server address for remote store")?,
+                ),
+            }?,
+        )
+    };
 
     match run_mode {
-        local_args @ RunMode::OneShot { .. } => immediate::run(local_args, tenstore).await,
-        api_args @ RunMode::LocalApi { .. } => api::serve(api_args, tenstore).await,
-        http_args @ RunMode::Http { .. } => lpn::http::run(http_args, tenstore).await,
+        setup_args @ RunMode::Setup { .. } => immediate::setup(setup_args).await,
+        verify_args @ RunMode::Verify { .. } => immediate::verify(verify_args),
+        local_args @ RunMode::OneShot { .. } => immediate::run(local_args, tenstore()?).await,
+        api_args @ RunMode::LocalApi { .. } => api::serve(api_args, tenstore()?).await,
+        http_args @ RunMode::Http { .. } => lpn::http::run(http_args, tenstore()?).await,
     }
 }
 
 #[derive(Copy, Clone, clap::ValueEnum)]
 pub enum ModelFormat {
     Onnx,
+    Gguf,
+    Safetensors,
+}
+
+/// The subset of [`ModelFormat`] that `setup` applies to: ONNX models have fixed input shapes and
+/// no context capacity, so they have nothing to set up ahead of a particular run.
+#[derive(Copy, Clone, clap::ValueEnum)]
+pub enum LlmModelFormat {
     Gguf,
     Safetensors,
 }

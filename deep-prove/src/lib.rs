@@ -1,5 +1,6 @@
 pub mod middleware;
 pub mod store;
+pub mod verify;
 
 /// Get version from `GIT_DESC_VER` compile-time env var, which must be
 /// provided by build.rs via `export_version_from_git`, with a
