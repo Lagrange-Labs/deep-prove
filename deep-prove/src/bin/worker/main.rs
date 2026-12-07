@@ -17,6 +17,7 @@ use zkml::{
     model::Model,
     parser::onnx::FloatOnnxLoader,
     quantization::{AbsoluteMax, ModelMetadata},
+    srs::{SrsArgs, SrsSource},
 };
 
 mod api;
@@ -108,8 +109,9 @@ async fn run_model_v1<S: Store>(
         info!("Generating proving and verifier contexts");
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let _enter = ctx_span.enter();
-            let (prover_ctx, verifier_ctx) =
-                model.generate_contexts().context("generating model")?;
+            let (prover_ctx, verifier_ctx) = model
+                .generate_contexts(&SrsSource::Fresh)
+                .context("generating model")?;
             Ok((prover_ctx, verifier_ctx, model))
         })
         .await
@@ -277,9 +279,9 @@ enum RunMode {
     },
     /// Generate reusable proving parameters for a model, without proving anything.
     ///
-    /// Writes `<out>.pk` (kept by the prover) and `<out>.vk` (handed to whoever verifies).
-    /// `RNG_SEED` must be set, and set to the same value when proving: the parameters commit to
-    /// one particular quantization of the model, and calibrating it draws randomness.
+    /// Writes `<out>.pk` (kept by the prover) and `<out>.vk` (handed to whoever verifies). The
+    /// parameters commit to one particular quantization of the model; the seed its calibration
+    /// drew from is recorded in them, and `one-shot --params` adopts it.
     Setup {
         /// The model to generate parameters for.
         #[arg(short = 'm', long = "model", required = true)]
@@ -313,6 +315,14 @@ enum RunMode {
         /// Basename of the parameter files to write, e.g. `--out params/gpt2-64`.
         #[arg(long, required = true)]
         out: PathBuf,
+
+        /// Seed for the random sequence quantization is calibrated over. Recorded in the
+        /// parameters, so it need not be remembered; drawn at random if not given.
+        #[arg(long)]
+        quantization_seed: Option<u64>,
+
+        #[command(flatten)]
+        srs: SrsArgs,
     },
     /// Prove inference on local files
     #[command()]
@@ -331,7 +341,15 @@ enum RunMode {
             short = 'i',
             long,
             required_if_eq("model_format", "onnx"),
-            conflicts_with_all = ["prompt", "tokenizer", "config", "max_new_tokens", "params"]
+            conflicts_with_all = [
+                "prompt",
+                "tokenizer",
+                "config",
+                "max_new_tokens",
+                "params",
+                "srs_ceremony",
+                "kzg_trapdoor_file",
+            ]
         )]
         inputs: Option<PathBuf>,
 
@@ -382,8 +400,16 @@ enum RunMode {
         /// Basename of parameters written by `setup`, e.g. `--params params/gpt2-64`. Reuses
         /// them instead of generating a context, and leaves the verifying key out of the proof:
         /// verify with `deep-prove-cli verify <proof> --vk <params>.vk`.
-        #[arg(long, conflicts_with = "inputs")]
+        #[arg(long, conflicts_with_all = ["inputs", "srs_ceremony", "kzg_trapdoor_file"])]
         params: Option<PathBuf>,
+
+        /// Seed for the random sequence quantization is calibrated over (LLM only); drawn at
+        /// random if not given. With `--params`, the seed recorded in the parameters is used.
+        #[arg(long, conflicts_with_all = ["inputs", "params"])]
+        quantization_seed: Option<u64>,
+
+        #[command(flatten)]
+        srs: SrsArgs,
     },
     /// Verify a proof file, so that a one-shot workflow needs no other binary.
     ///

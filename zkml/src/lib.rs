@@ -34,6 +34,7 @@ pub mod parser;
 pub mod poly_commit;
 pub mod quantization;
 pub mod shape;
+pub mod srs;
 pub mod tensor;
 pub use crate::number::Number;
 use crate::quantization::ToElement;
@@ -289,9 +290,9 @@ pub fn seed_from_env_or_rng() -> u64 {
 
 /// The seed pinned by `RNG_SEED`, or `None` when it is unset.
 ///
-/// Reproducibility of quantization hangs on this being set — see [`crate::params`] — so anything
-/// recording how a set of proving parameters was produced needs to tell "seeded with 42" apart
-/// from "seeded from system entropy, and therefore not reproducible".
+/// For tests, benchmarks and examples. Proving flows take their quantization seed and SRS source
+/// as explicit arguments (see [`crate::params::SetupId::quantization_seed`] and [`crate::srs`]),
+/// never from the environment.
 pub fn env_rng_seed() -> Option<u64> {
     env::var("RNG_SEED")
         .ok()
@@ -338,7 +339,7 @@ mod test {
 
         println!("[+] Loaded onnx file");
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("Unable to generate contexts");
         println!("[+] Setup parameters");
 

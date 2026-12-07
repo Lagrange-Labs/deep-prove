@@ -923,7 +923,7 @@ mod tests {
 
         info!("GENERATING CONTEXT...");
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("Unable to generate contexts");
 
         info!("GENERATING CONTEXT DONE...");
@@ -958,7 +958,7 @@ mod tests {
         let trace = model.run(inputs, &mut GenStore::default()).unwrap();
 
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("Unable to generate contexts");
 
         let (proof, io) = P::prove(&prover_ctx, trace, &model).expect("unable to generate proof");

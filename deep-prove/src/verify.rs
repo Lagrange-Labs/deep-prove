@@ -12,7 +12,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use tracing::{info, warn};
-use zkml::model::llm::{LLMVerifierContext, WithMaxContext};
+use zkml::{
+    model::llm::{LLMVerifierContext, WithMaxContext},
+    srs::SrsKind,
+};
 
 use crate::middleware::{
     llm::{F, LlmOneShotOutput, Pcs},
@@ -158,6 +161,15 @@ fn llm_proof(llm: LlmOneShotOutput, options: &VerifyOptions) -> Result<()> {
              with --vk"
         ),
     };
+
+    match &verifier.setup().srs {
+        Some(SrsKind::Pinned) => warn!(
+            "this verifying key was generated from a pinned KZG trapdoor: whoever holds it can \
+             forge proofs, so a successful verification proves nothing"
+        ),
+        Some(srs) => info!("SRS: {srs}"),
+        None => {}
+    }
 
     // What the run did, which the key cannot know. Prover-supplied unless stated in the options.
     let window = agreed("a context window of", claimed_context, options.max_context)?;

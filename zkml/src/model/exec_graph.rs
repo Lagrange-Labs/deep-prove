@@ -37,6 +37,8 @@ impl<F: PrimeField, PCS: CommitmentScheme> AsRef<SerializableGraphCtx<F, PCS>>
 
 /// This crate supports running generic models (CNNs, MLPs, etc) and auto regressive models (LLMs).
 /// This enum reflects the different types of inference required to support these use cases.
+// One engine per run, moved a handful of times: not worth boxing the driver for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, Deserialize)]
 pub enum InferenceEngine {
     Generic(Model<Element>),
@@ -587,7 +589,7 @@ mod tests {
     fn test_exec_graph_data_serialization() -> anyhow::Result<()> {
         let (model, input) = Model::random(6)?;
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
         let store: GenStore = Default::default();
         let num_chunks = Some(3);

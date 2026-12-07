@@ -685,7 +685,7 @@ pub(crate) mod tests {
             .unwrap();
         let trace = padded_model.run(input_tensors, &mut store)?;
         let (prover_ctx, verifier_ctx) = padded_model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("Unable to generate contexts");
 
         let (proof, io) =

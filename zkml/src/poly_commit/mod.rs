@@ -271,7 +271,7 @@ mod tests {
             model_polys.clone(),
             lookup_ctx.iter().collect_vec().as_slice(),
             max_node_id.into(),
-            &mut rng,
+            &crate::srs::SrsSource::insecure_for_tests(),
         )?
         .generate_contexts()?;
 

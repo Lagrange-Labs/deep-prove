@@ -28,6 +28,7 @@ use zkml::{
         },
         safe::RawSafeTensors,
     },
+    srs::SrsArgs,
 };
 
 type F = ark_bn254::Fr;
@@ -121,8 +122,18 @@ struct LLMArgs {
 
     /// basename of the param files to use for the prover and verifier.
     /// e.g. "--params setup" will search for "setup.pk" and "setup.vk" in the current directory.
-    #[arg(long)]
+    /// The quantization seed is taken from the parameters.
+    #[arg(long, conflicts_with_all = ["srs_ceremony", "kzg_trapdoor_file"])]
     load_params: Option<String>,
+
+    /// Seed for the random sequence quantization is calibrated over. Recorded in the generated
+    /// parameters; drawn at random if not given. Has no effect with `--accuracy`, whose
+    /// calibration draws no randomness.
+    #[arg(long, conflicts_with = "load_params")]
+    quantization_seed: Option<u64>,
+
+    #[command(flatten)]
+    srs: SrsArgs,
 
     /// Basename of the prover and verifier context files to save.
     /// e.g. "--save_params setup" will save the prover and verifier context to "setup.pk" and "setup.vk" in the current directory.
@@ -199,6 +210,18 @@ fn main() -> anyhow::Result<()> {
             .join(", ")
     );
 
+    // Reusing parameters means re-deriving the quantized model they commit to, so the seed comes
+    // from them. Read from the header alone: the rest of the file runs to gigabytes.
+    let quantization_seed = match args.load_params {
+        Some(ref params) => zkml::params::read_prover_setup_id(format!("{params}.pk"))?
+            .quantization_seed
+            // A seedless setup was calibrated deterministically: any seed will do here, and if the
+            // parameters disagree with this run, the compatibility check below says so.
+            .unwrap_or_default(),
+        None => zkml::params::quantization_seed_or_random(args.quantization_seed),
+    };
+    let srs = args.srs.source()?;
+
     let (driver, tokeniser) = parse_model(&args, max_context)?;
 
     let mut premeasure = Measure::new()
@@ -209,7 +232,9 @@ fn main() -> anyhow::Result<()> {
     }
     info!("Converting model into provable model...");
     let (mut driver, _metadata) = if !args.accuracy {
-        premeasure.r(HEADER_MODEL_QUANT, || driver.into_provable_llm(None))?
+        premeasure.r(HEADER_MODEL_QUANT, || {
+            driver.into_provable_llm(quantization_seed, None)
+        })?
     } else {
         match args.model {
             Model::GPT2 => premeasure.r(HEADER_MODEL_QUANT, || {
@@ -218,7 +243,9 @@ fn main() -> anyhow::Result<()> {
             Model::Gemma3 => premeasure.r(HEADER_MODEL_QUANT, || {
                 driver.into_provable_llm_with_transform::<Gemma3>(&tokeniser)
             })?,
-            Model::Llama2 => premeasure.r(HEADER_MODEL_QUANT, || driver.into_provable_llm(None))?,
+            Model::Llama2 => premeasure.r(HEADER_MODEL_QUANT, || {
+                driver.into_provable_llm(quantization_seed, None)
+            })?,
         }
     };
 
@@ -260,7 +287,7 @@ fn main() -> anyhow::Result<()> {
         let (mut prover_ctx, mut verifier_ctx): (
             ProverContext<F, Pcs>,
             LLMVerifierContext<F, Pcs>,
-        ) = premeasure.r(HEADER_CONTEXT_GENERATION, || driver.context())?;
+        ) = premeasure.r(HEADER_CONTEXT_GENERATION, || driver.context(&srs))?;
         // Both halves, so the `.pk` and the `.vk` beside it agree on which model they are for.
         prover_ctx.setup.model = model_id.clone();
         verifier_ctx.setup_mut().model = model_id;
@@ -270,12 +297,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(ref save_params) = args.save_params {
         if args.load_params.is_some() {
             bail!("Cannot save parameters if loading parameters is also specified");
-        }
-        if run_setup.rng_seed.is_none() {
-            warn!(
-                "RNG_SEED is unset, so quantization calibration is not reproducible and these \
-                 parameters will be rejected when loaded; set RNG_SEED to save reusable ones"
-            );
         }
         info!("Saving proving contexts to {save_params}.pk and {save_params}.vk...");
         zkml::params::save_prover_context(format!("{save_params}.pk"), &prover_ctx)?;
@@ -291,7 +312,8 @@ fn main() -> anyhow::Result<()> {
 
         verifier_ctx.setup().check_window(max_ctx)?;
         driver.with_max_context(max_ctx);
-        let user_tokens = driver.random_sequence(user_prompt);
+        // Benchmark prompts, unrelated to quantization: still seeded by `RNG_SEED` when set.
+        let user_tokens = driver.random_sequence(user_prompt, &mut zkml::rng_from_env_or_random());
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
         let (trace, chunks) = if args.distributed {
             let (chunks, split_node_info) = prover_ctx.split_in_chunks(

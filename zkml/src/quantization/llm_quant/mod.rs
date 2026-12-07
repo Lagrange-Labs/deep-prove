@@ -569,7 +569,8 @@ mod tests {
             Driver::load_from_model(model_type.clone(), &raw_safe, Some(MAX_CONTEXT))?
                 .into_provable_llm_with_transform::<M>(&tokenizer)?;
 
-        let user_tokens = driver.random_sequence(MAX_CONTEXT - 2);
+        let user_tokens =
+            driver.random_sequence(MAX_CONTEXT - 2, &mut crate::rng_from_env_or_random());
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
         let mut store = GenStore::default();
 
@@ -600,9 +601,12 @@ mod tests {
             .into_provable_llm_with_transform::<M>(&tokenizer)?;
 
         driver.model.describe();
-        let (prover_ctx, verifier_ctx) = driver.context::<F, Pcs>()?.with_max_context(MAX_CONTEXT);
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(MAX_CONTEXT);
 
-        let user_tokens = driver.random_sequence(MAX_CONTEXT - 2);
+        let user_tokens =
+            driver.random_sequence(MAX_CONTEXT - 2, &mut crate::rng_from_env_or_random());
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
         let mut store = GenStore::default();
 

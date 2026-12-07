@@ -10,7 +10,7 @@ use crate::{
     model::{Model, ModelCtx, trace::SplittedNodesInfo},
     params::SetupId,
     poly_commit::context::{CommitmentProverCtx, CommitmentVerifierCtx, GlobalCommitmentContext},
-    rng_from_env_or_random,
+    srs::SrsSource,
     tensor::CommitmentId,
     to_field,
 };
@@ -106,6 +106,7 @@ impl Model<Element> {
     >(
         &self,
         input_shapes: &[Shape],
+        srs: &SrsSource,
     ) -> anyhow::Result<(
         ModelCtx<F>,
         GlobalCommitmentContext<'static, F, PCS>,
@@ -198,24 +199,25 @@ impl Model<Element> {
             max_poly_len.is_power_of_two(),
             "Polynomial length is now a power of 2"
         );
-        let mut rng = rng_from_env_or_random();
         let commitment_ctx = GlobalCommitmentContext::<F, PCS>::new(
             max_poly_len.trailing_zeros() as usize, // we need to provide the number of variables
             model_polys,
             &lookup_ctx.tables.keys().collect_vec(),
             graph_ctx.next_node_id(),
-            &mut rng,
+            srs,
         )?;
         debug!("{} commitment generated.", metrics.to_span());
         Ok((ModelCtx::new(graph_ctx), commitment_ctx, lookup_ctx))
     }
 
-    /// Generate the prover and verifier contexts for the input shape embedded in the model
+    /// Generate the prover and verifier contexts for the input shape embedded in the model, drawing
+    /// the commitment scheme's SRS from `srs`.
     pub fn generate_contexts<
         F: PrimeField + crate::mapped::MappableElement,
         PCS: CommitmentScheme<Field = F>,
     >(
         &self,
+        srs: &SrsSource,
     ) -> anyhow::Result<(ProverContext<'static, F, PCS>, VerifierContext<F, PCS>)> {
         // NOTE: here we pad the tensor because trace is unpadded - both the layer and this logic pad the tensor
         // - could be later optimized to only pad once if necessary
@@ -228,8 +230,12 @@ impl Model<Element> {
         let _guard = span.enter();
         // Recorded unpadded, as the model declares them: that is what a later run comparing its
         // own identity against these contexts will have to hand.
-        let setup = SetupId::current::<PCS>(self.input_shapes());
-        let (step_info, commitment_ctx, lookup) = self.build_global_context_data(&input_shapes)?;
+        //
+        // A bare model does not know how it was quantized, so no seed is recorded here; the LLM
+        // driver, which does, overwrites this identity with its own.
+        let setup = SetupId::current::<PCS>(self.input_shapes(), None).with_srs(srs.kind());
+        let (step_info, commitment_ctx, lookup) =
+            self.build_global_context_data(&input_shapes, srs)?;
         let (prover_ctx, verifier_ctx) = commitment_ctx.generate_contexts()?;
 
         let prover_ctx = ProverContext {
@@ -259,6 +265,7 @@ impl Model<Element> {
     >(
         &self,
         input_shapes: Vec<Shape>,
+        srs: &SrsSource,
     ) -> anyhow::Result<(ProverContext<'static, F, PCS>, VerifierContext<F, PCS>)> {
         let span = info_span!(
             "zkml_generate_contexts_for_input_shapes",
@@ -266,8 +273,9 @@ impl Model<Element> {
         );
         let _guard = span.enter();
         debug!("Building global context");
-        let setup = SetupId::current::<PCS>(input_shapes.clone());
-        let (steps_info, commitment_ctx, lookup) = self.build_global_context_data(&input_shapes)?;
+        let setup = SetupId::current::<PCS>(input_shapes.clone(), None).with_srs(srs.kind());
+        let (steps_info, commitment_ctx, lookup) =
+            self.build_global_context_data(&input_shapes, srs)?;
         debug!("Built global context");
         debug!("Building all contexts");
         let (commit_prover_ctx, commit_verifier_ctx) = commitment_ctx.generate_contexts()?;

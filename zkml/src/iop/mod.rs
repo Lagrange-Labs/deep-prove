@@ -258,7 +258,7 @@ mod test {
         model.describe();
         let trace = model.run(input, &mut Default::default()).unwrap();
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
         let (proof, io) = P::prove(&prover_ctx, trace, &model).expect("unable to generate proof");
         verify::<_, T, _>(&verifier_ctx, proof, io).expect("invalid proof");
@@ -271,7 +271,7 @@ mod test {
         model.describe();
         let trace = model.run(input, &mut Default::default()).unwrap();
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
         let (proof, io) = P::prove(&prover_ctx, trace, &model).expect("unable to generate proof");
         verify::<_, T, _>(&verifier_ctx, proof, io).expect("invalid proof");
@@ -285,7 +285,7 @@ mod test {
         model.describe();
         let trace = model.run(inputs, &mut Default::default()).unwrap();
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
         let chunking_strategy = DefaultChunkingStrategy::from(&trace);
         let (proof, io) = P::chunked_prove_local::<_, ThreadPoolExecutor>(
@@ -314,7 +314,7 @@ mod test {
         model.describe();
         let trace = model.run(inputs, &mut Default::default()).unwrap();
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
         let chunking_strategy = DefaultChunkingStrategy::from(&trace);
         let (proof, io) = P::chunked_prove_local::<_, SequentialExecutor>(

@@ -500,11 +500,14 @@ mod tests {
         // Rewrite the model by applying our transformation rule
         let conf = default_pipeline_config().with_float_rules(vec![Box::new(GPT2RMSNorm)]);
 
-        let (driver, _metadata) = driver.into_provable_llm(Some(conf))?;
+        let (driver, _metadata) =
+            driver.into_provable_llm(crate::seed_from_env_or_rng(), Some(conf))?;
         let input_tensors = driver.tokens_to_tensor(&user_tokens)?;
         let trace = driver.run_elements(input_tensors, &mut GenStore::default())?;
 
-        let (prover_ctx, verifier_ctx) = driver.context::<F, Pcs>()?.with_max_context(max_context);
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(max_context);
         let (proof, io) = driver.prove(&prover_ctx, trace)?;
         verifier_ctx.verify(proof, user_tokens, io)?;
         Ok(())

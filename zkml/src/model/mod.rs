@@ -2036,7 +2036,7 @@ pub(crate) mod test {
         let mut store = GenStore::default();
         let trace = model.run(vec![input], &mut store).unwrap();
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("Unable to generate contexts");
 
         let (proof, io) = P::prove(&prover_ctx, trace, &model).expect("unable to generate proof");
@@ -2192,7 +2192,7 @@ pub(crate) mod test {
 
         let trace = model.run(input_tensors, store)?;
         let (mut prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("Unable to generate contexts");
         tamper(&mut prover_ctx);
         let outputs = trace.outputs().to_vec();

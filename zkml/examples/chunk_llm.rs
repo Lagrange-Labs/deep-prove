@@ -67,7 +67,7 @@ impl GraphRuner for GPT2Runner {
     )> {
         let (driver, _metadata) =
             Driver::load_from_model(GPT2::new(), &RawGGUF::new(self.gguf_path.clone()), Some(10))?
-                .into_provable_llm(None)?;
+                .into_provable_llm(zkml::seed_from_env_or_rng(), None)?;
         let input_tensor = Tensor::new(
             vec![self.user_input.len()].into(),
             self.user_input
@@ -75,7 +75,8 @@ impl GraphRuner for GPT2Runner {
                 .map(|t| t.as_tensor_type_param::<Element>())
                 .collect::<Vec<_>>(),
         )?;
-        let (prover_ctx, verifier_ctx) = driver.context::<F, Pcs>()?;
+        let (prover_ctx, verifier_ctx) =
+            driver.context::<F, Pcs>(&zkml::srs::SrsSource::insecure_for_tests())?;
         self.chunk_strategy = Some(driver.chunking_strategy(&input_tensor, &prover_ctx)?);
         self.vk = Some(verifier_ctx);
         Ok((prover_ctx, InferenceEngine::LLM(driver), vec![input_tensor]))

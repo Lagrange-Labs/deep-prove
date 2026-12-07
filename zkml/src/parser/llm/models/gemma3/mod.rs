@@ -1146,14 +1146,14 @@ pub mod safe_tests {
         let max_context = 12;
         let raw = RawSafeTensors::from_hugging_face_cached(GEMMA3_SAFE_MODEL)?;
         let (driver, _metadata) = Driver::load_from_model(Gemma3::new(), &raw, Some(max_context))?
-            .into_provable_llm(None)?;
+            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
         let tokenizer = Gemma3::new().load_tokenizer(&raw)?;
         let user_tokens = tokenizer.tokenize("The sky is");
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
         let trace = driver.run_elements(input_tensor, &mut GenStore::default())?;
         let (prover_ctx, _verifier_ctx) = driver
-            .context::<ark_bn254::Fr, Pcs>()?
+            .context::<ark_bn254::Fr, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
             .with_max_context(max_context);
         let num_provers = Some(6);
         let chunking_strategy = LLMChunkingStrategy::from((&trace, &prover_ctx.model_ctx));

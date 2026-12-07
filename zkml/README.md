@@ -161,22 +161,47 @@ The proving context (`pk` / `vk`) is the most expensive one-off step. Save it to
 
 ```bash
 # First run: generate and save
-RNG_SEED=42 cargo run --release --bin bench-llm -- \
+cargo run --release --bin bench-llm -- \
   --model gpt2 --hf openai-community/gpt2 --sequence 64 \
-  --save_params setup
+  --save-params setup
 
 # Subsequent runs: skip context generation
-RNG_SEED=42 cargo run --release --bin bench-llm -- \
+cargo run --release --bin bench-llm -- \
   --model gpt2 --hf openai-community/gpt2 --sequence 64 \
-  --load_params setup
+  --load-params setup
 ```
 
 This writes/reads `setup.pk` and `setup.vk` in the current directory.
 
-`RNG_SEED` is required, and must be the same for both runs. Saved parameters commit to one
-particular quantization of the model, and quantization calibration draws randomness — without a
-pinned seed the reloading run re-derives a differently calibrated model, whose lookup tables the
-saved context knows nothing about.
+Saved parameters commit to one particular quantization of the model, and quantization calibration
+draws randomness. The seed it draws from is recorded in the parameters, and `--load-params` adopts
+it, so the reloading run re-derives the same calibrated model. Pass `--quantization-seed <u64>`
+when generating to choose the seed; otherwise one is drawn at random and logged.
+
+The KZG trapdoor behind the parameters is drawn separately, from OS entropy, and discarded. It is
+never derived from the quantization seed, which is public. For development only,
+`--kzg-trapdoor-file <path>` (a file holding 64 hex characters) makes it reproducible, at the cost
+of making the parameters insecure: anyone holding that file can forge proofs.
+
+That still means a verifier has to trust whoever generated the parameters, since they could have
+kept the trapdoor. To remove that trust, load the SRS from a public powers-of-tau ceremony, whose
+trapdoor nobody knows as long as one participant was honest:
+
+```bash
+cargo run --release --bin bench-llm -- \
+  --model gpt2 --hf openai-community/gpt2 --sequence 64 \
+  --srs-ceremony ppot_0080_20.ptau --srs-ceremony-digest <128 hex characters> \
+  --save-params setup
+```
+
+The file is a snarkjs `.ptau` transcript over BN254, such as the Perpetual Powers of Tau files
+(`ppot_0080_<k>.ptau`, published by PSE). It must hold at least `2^v + 1` G1 powers, where `v` is
+the largest number of variables of a committed polynomial chunk; GPT-2 needs `k = 20`, and the
+error message names the requirement if the file is too small. Pass the BLAKE2b-512 digest the
+ceremony published for the file (`b2sum` prints it): without it the file is still checked to be a
+consistent set of powers, but not tied to the public ceremony. The transcript name and digest are
+recorded in the parameters, and `verify` reports them. The worker's `setup` and `one-shot` take the
+same flags.
 
 A run may use a shorter context window than the parameters were generated for, but not a longer
 one, and not a different capacity: `--max-context` must match what was saved.

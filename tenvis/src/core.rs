@@ -208,7 +208,9 @@ impl GlobalContext {
 
             let mut min_max_tracker_elt = InferenceTracker::new(InferenceTrackingMode::MinMax);
             let mut store_elt = GenStore::default();
-            let (driver_elt, _metadata) = driver_f32.into_provable_llm(None)?;
+            // A debugging view, not a proving flow: `RNG_SEED` still picks the calibration.
+            let (driver_elt, _metadata) =
+                driver_f32.into_provable_llm(zkml::seed_from_env_or_rng(), None)?;
             let input_tensor = driver_elt.tokens_to_tensor(&user_tokens)?;
             let trace_elt = driver_elt.run_elements_with_tracker(
                 input_tensor,

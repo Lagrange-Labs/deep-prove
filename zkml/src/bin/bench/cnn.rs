@@ -310,7 +310,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     let ctx = if !args.skip_proving {
         Some(
             model
-                .generate_contexts::<F, Pcs>()
+                .generate_contexts::<F, Pcs>(&zkml::srs::SrsSource::Fresh)
                 .expect("unable to generate context"),
         )
     } else {

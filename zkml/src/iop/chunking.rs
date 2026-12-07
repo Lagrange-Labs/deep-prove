@@ -1058,7 +1058,7 @@ fn compute_num_chunks_for_group<'a, F: PrimeField>(
     }).try_fold(None, |num_chunks_for_group, item| {
         let (node_id, num_chunks_for_node) = item?;
         let num_chunks_for_node = num_chunks_for_node.ok_or(
-            anyhow!("No number of chunks foudn for node {node_id}")
+            anyhow!("No number of chunks found for node {node_id}")
         )?;
         if let Some(n) = num_chunks_for_group {
             ensure!(n == num_chunks_for_node, "Inconsistent number of chunks for different nodes in the same group: {n} vs {num_chunks_for_node}");
@@ -1109,7 +1109,7 @@ impl ChunkingStrategy for DefaultChunkingStrategy {
                 .filter_map(|(node_id, node)| {
                     let unpadded_input_shapes = get_input_shapes_for_node(model, node_id, &shapes);
                     let output_shapes = node.output_shapes(&unpadded_input_shapes, PaddingMode::NoPadding)
-                        .expect("Shouldn't fail since we successfuly generated the context for this model");
+                        .expect("Shouldn't fail since we successfully generated the context for this model");
                     shapes.extend(
                             output_shapes
                             .into_iter()
@@ -1573,7 +1573,7 @@ impl ChunkingStrategy for DefaultChunkingStrategy {
                             Edge::new(edge.source(), split_id, edge.ports().clone(), edge.weight),
                         )?;
                     }
-                    // add egdes to link SplitLayer to the chunked layers of the splitted node
+                    // add edges to link SplitLayer to the chunked layers of the splitted node
                     let neighbor_node_ids = &splitted_nodes
                         .inner_nodes
                         .get(&splitted_node_id)
@@ -1689,7 +1689,7 @@ fn compute_unpadded_output_shapes<F: PrimeField>(
         let unpadded_input_shapes = get_input_shapes_for_node(model, node_id, &shapes);
         let output_shapes = node
             .output_shapes(&unpadded_input_shapes, PaddingMode::NoPadding)
-            .expect("Shouldn't fail since we successfuly generated the context for this model");
+            .expect("Shouldn't fail since we successfully generated the context for this model");
         shapes.extend(
             output_shapes
                 .into_iter()
@@ -1847,7 +1847,7 @@ impl ChunkingStrategy for LLMChunkingStrategy {
         mut num_chunks: usize,
         mut next_node_id: impl Iterator<Item = NodeId>,
     ) -> anyhow::Result<(Vec<ChunkedGraph>, SplittedNodes)> {
-        // this is the divisor employed to compute the minimun number of vertical chunks
+        // this is the divisor employed to compute the minimum number of vertical chunks
         const FRACTION_FOR_MIN_VERTICAL_CHUNKS: usize = 4;
         const FRACTION_FOR_MIN_HORIZONTAL_CHUNKS: usize = 2;
         // first, find add layers there are in the model
@@ -1860,7 +1860,7 @@ impl ChunkingStrategy for LLMChunkingStrategy {
         // check if there is an Absolute Positional layer at the beginning of the model
         let mut forward_iter = model.nodes.forward_inners();
         let (embedding_node_id, embedding_node) =
-            forward_iter.next().expect("No iniital node found in LLM?");
+            forward_iter.next().expect("No initial node found in LLM?");
         ensure!(
             embedding_node.variant_name() == "Embeddings",
             "First node of LLM is not Embeddings"
@@ -1894,7 +1894,7 @@ impl ChunkingStrategy for LLMChunkingStrategy {
                     node_id
                         != layers
                             .last()
-                            .expect("At least 1 layer msut be found in embedding chunk")
+                            .expect("At least 1 layer must be found in embedding chunk")
                 } else {
                     true
                 }
@@ -1985,7 +1985,7 @@ impl ChunkingStrategy for LLMChunkingStrategy {
                         (edge.source() == einsum_node_id && edge.target() == logits_node_id)
                             .then_some(edge)
                     ).ok_or(
-                        anyhow!("No edge found between final prjection node {einsum_node_id} and Logits node {logits_node_id}")
+                        anyhow!("No edge found between final projection node {einsum_node_id} and Logits node {logits_node_id}")
                     )?;
                     let new_edge = Edge::new(
                         new_einsum_id,
@@ -2076,7 +2076,7 @@ impl ChunkingStrategy for LLMChunkingStrategy {
                         Edge::new(edge.source(), split_id, edge.ports().clone(), edge.weight),
                     )?;
                 }
-                // add egdes to link SplitLayer to the chunked layers of the splitted node
+                // add edges to link SplitLayer to the chunked layers of the splitted node
                 let new_einsum_node_ids = &splitted_nodes
                     .inner_nodes
                     .get(&einsum_node_id)
@@ -2298,7 +2298,7 @@ mod test {
         let (model, _input) = Model::random(num_dense_layers).unwrap();
         model.describe();
         let (prover_ctx, _verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
         let strategy = DefaultChunkingStrategy::new(model.input_shapes());
         let (chunks, _) = strategy
@@ -2329,9 +2329,11 @@ mod test {
                 &RawGGUF::new(model_path.clone()),
                 Some(MAX_CONTEXT),
             )?
-            .into_provable_llm(None)?;
+            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
-            let ctx = driver.context::<F, Pcs>()?.with_max_context(MAX_CONTEXT);
+            let ctx = driver
+                .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+                .with_max_context(MAX_CONTEXT);
 
             Ok(ctx)
         })?;

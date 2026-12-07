@@ -5,7 +5,6 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap};
 
 use ark_ff::PrimeField;
-use ark_std::rand::Rng;
 use dp_crypto::{
     ArcMultilinearExtension,
     arkyper::{
@@ -24,6 +23,7 @@ use crate::{
     poly_commit::{
         ChunkedCommitment, num_vars_for_chunk, table_poly_id, verifier::VerifierCommitment,
     },
+    srs::{SrsSetup, SrsSource},
     tensor::CommitmentId,
 };
 
@@ -305,12 +305,12 @@ where
     F: PrimeField + crate::mapped::MappableElement,
 {
     /// Make a new [`GlobalCommitmentContext`]
-    pub fn new<R: Rng>(
+    pub fn new(
         witness_poly_num_vars: usize,
         polys: HashMap<CommitmentId, DensePolynomial<'a, F>>,
         lookup_ctx: &[&Table],
         max_node_id: NodeId,
-        rng: &mut R,
+        srs: &SrsSource,
     ) -> Result<GlobalCommitmentContext<'a, F, PCS>> {
         // Find the maximum size so we can generate params
         let max_num_vars = polys.iter().fold(witness_poly_num_vars, |acc, (_, poly)| {
@@ -322,7 +322,7 @@ where
 
         debug!("Building PCS params for {pcs_max_num_vars} max variables...");
         let m = Metrics::new();
-        let (prover_params, verifier_params) = PCS::test_setup(rng, pcs_max_num_vars);
+        let (prover_params, verifier_params) = PCS::srs_setup(srs, pcs_max_num_vars)?;
         debug!("{} PPs & VPs built", m.to_span());
 
         // Find the maximum node id used in this model so we can pick a unique node id for table related commitments.

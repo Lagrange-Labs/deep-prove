@@ -24,6 +24,7 @@ impl FPTransformModel for Gemma3 {
             max_context,
             padding_mode,
             ignore_eos,
+            quantization_seed,
         } = driver;
         let mut norm_adapted_model = Gemma3Transform.apply(model)?;
 
@@ -179,6 +180,7 @@ impl FPTransformModel for Gemma3 {
             max_context,
             padding_mode,
             ignore_eos,
+            quantization_seed,
         })
     }
 }

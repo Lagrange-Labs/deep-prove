@@ -53,7 +53,8 @@ impl GraphRuner for CifarRunner {
                 .expect("failed to parse zstd"),
         )?;
         let input_tensors = model.load_input_flat(inputs)?;
-        let (pk, vk) = model.generate_contexts::<F, Pcs>()?;
+        let (pk, vk) =
+            model.generate_contexts::<F, Pcs>(&zkml::srs::SrsSource::insecure_for_tests())?;
         self.vk = Some(vk);
         Ok((pk, InferenceEngine::Generic(model), input_tensors))
     }

@@ -86,7 +86,7 @@ fn prove(c: &mut Criterion) {
     let inputs = zstd::Decoder::new(MLP_IRIS_INPUT).expect("failed to parse zstd");
     let (model, metadata, inputs) = parse_model_and_inputs(MLP_IRIS, inputs);
     let (prover_ctx, verifier_ctx) = model
-        .generate_contexts::<F, Pcs>()
+        .generate_contexts::<F, Pcs>(&zkml::srs::SrsSource::insecure_for_tests())
         .expect("unable to generate context");
 
     let inputs = inputs_to_elements(&model, &metadata, inputs);
@@ -101,7 +101,7 @@ fn prove(c: &mut Criterion) {
     let inputs = zstd::Decoder::new(CNN_CIFAR_INPUT).expect("failed to parse zstd");
     let (model, _metadata, inputs) = parse_model_and_inputs(CNN_CIFAR, inputs);
     let (prover_ctx, verifier_ctx) = model
-        .generate_contexts::<F, Pcs>()
+        .generate_contexts::<F, Pcs>(&zkml::srs::SrsSource::insecure_for_tests())
         .expect("unable to generate context");
 
     let inputs = inputs_to_elements(&model, &metadata, inputs);
@@ -129,7 +129,7 @@ fn inference(c: &mut Criterion) {
         let format = RawGGUF::new(model_path);
         let driver = Driver::load_from_model(GPT2::new(), &format, Some(max_context))
             .expect("failed to instantiate GPT2 driver");
-        let user_tokens = driver.random_sequence(1);
+        let user_tokens = driver.random_sequence(1, &mut zkml::rng_from_env_or_random());
 
         let driver_f32: &Driver<f32> = &driver;
         let inputs_f32 = vec![driver_f32.tokens_to_tensor(&user_tokens).unwrap()];
@@ -142,7 +142,7 @@ fn inference(c: &mut Criterion) {
         });
 
         let (driver_elt, _metadata) = driver
-            .into_provable_llm(None)
+            .into_provable_llm(zkml::seed_from_env_or_rng(), None)
             .expect("Driver should be provable");
         let driver_elt: Driver<Element> = driver_elt;
         let inputs_elt = vec![driver_elt.tokens_to_tensor(&user_tokens).unwrap()];

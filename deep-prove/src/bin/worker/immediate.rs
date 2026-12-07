@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use ark_bn254::Bn254;
 use deep_prove::store::MemStore;
 use dp_crypto::arkyper::HyperKZG;
@@ -43,6 +43,7 @@ use zkml::{
         safe::RawSafeTensors,
     },
     quantization::ScalingStrategyKind,
+    srs::SrsSource,
 };
 
 use crate::{LlmModelFormat, ModelFormat, RunMode};
@@ -64,12 +65,18 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
         max_new_tokens,
         ignore_eos,
         params,
+        quantization_seed,
+        srs,
     } = args
     else {
         unreachable!()
     };
 
     let _telemetry_guard = telemetry::setup_logging("deep-prove-worker", false);
+    let fresh = FreshSetup {
+        quantization_seed,
+        srs: srs.source()?,
+    };
 
     match model_format {
         ModelFormat::Onnx => run_one_shot_onnx(model, inputs, tenstore).await,
@@ -80,6 +87,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                 max_new_tokens,
                 ignore_eos,
                 params,
+                fresh,
                 tenstore,
             )
             .await
@@ -95,6 +103,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                 max_new_tokens,
                 ignore_eos,
                 params,
+                fresh,
                 tenstore,
             )
             .await
@@ -111,6 +120,8 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
         config,
         max_context,
         out,
+        quantization_seed,
+        srs,
     } = args
     else {
         unreachable!()
@@ -120,13 +131,9 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
     let span = tracing::info_span!("dp_worker_setup", capacity = max_context);
     let _entered = span.enter();
 
-    // Refused up front rather than written and rejected later: without a pinned seed the
-    // quantization these parameters commit to cannot be reproduced by the run that loads them.
-    ensure!(
-        zkml::env_rng_seed().is_some(),
-        "RNG_SEED must be set to generate reusable parameters, and set to the same value when \
-         proving; without it quantization calibration is not reproducible"
-    );
+    // Recorded in the parameters whether given or drawn, so a run reusing them can adopt it.
+    let quantization_seed = zkml::params::quantization_seed_or_random(quantization_seed);
+    let srs = srs.source()?;
 
     // `--out` is a basename, so what needs to exist is the directory holding it. Created now
     // rather than at the end: an unusable path should fail before a context is generated, not
@@ -148,11 +155,17 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
 
     // `ignore_eos` describes a run, not a setup: the proof file carries the value its run used
     // and the verifier applies that, so whatever is recorded here is overridden.
-    let artifacts = load_llm_artifacts(&model, None, Capacity::Fixed(max_context), false)?;
+    let artifacts = load_llm_artifacts(
+        &model,
+        None,
+        Capacity::Fixed(max_context),
+        false,
+        quantization_seed,
+    )?;
     info!("Generating proving parameters for a context of {max_context} tokens");
     let (mut prover_ctx, mut verifier_ctx) = artifacts
         .driver
-        .context::<F, Pcs>()
+        .context::<F, Pcs>(&srs)
         .context("generating contexts for LLM")?;
 
     let model_id = model.id()?;
@@ -170,6 +183,13 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
         vk_path.display()
     );
     Ok(())
+}
+
+/// How to generate parameters when a run is not reusing saved ones.
+struct FreshSetup {
+    /// The quantization seed asked for, if any.
+    quantization_seed: Option<u64>,
+    srs: SrsSource,
 }
 
 /// Verify a proof file, completing the one-shot workflow without reaching for the CLI.
@@ -264,13 +284,14 @@ async fn run_one_shot_llm(
     max_new_tokens: usize,
     ignore_eos: bool,
     params: Option<PathBuf>,
+    fresh: FreshSetup,
     mut tenstore: GenStore,
 ) -> anyhow::Result<()> {
     let request_span = tracing::info_span!("dp_worker_prove_inference", proof_id = %"one-shot-llm");
     let _entered = request_span.enter();
     let prompt = prompt.expect("clap enforces --prompt for LLM formats");
 
-    let capacity = match &params {
+    let (capacity, quantization_seed) = match &params {
         Some(base) => {
             let pk_path = suffixed(base, "pk");
             // Read from the header alone: the evaluations in that file run to gigabytes, and all
@@ -284,9 +305,18 @@ async fn run_one_shot_llm(
                 )
             })?;
             info!("Reusing parameters generated for a context of {capacity} tokens");
-            Capacity::Fixed(capacity)
+            // The model has to be re-derived exactly as the parameters quantized it. A seedless
+            // setup was calibrated deterministically, so any seed will do; if the parameters
+            // still disagree with this run, the compatibility check below says so.
+            (
+                Capacity::Fixed(capacity),
+                setup.quantization_seed.unwrap_or_default(),
+            )
         }
-        None => Capacity::FitRun { max_new_tokens },
+        None => (
+            Capacity::FitRun { max_new_tokens },
+            zkml::params::quantization_seed_or_random(fresh.quantization_seed),
+        ),
     };
 
     let LlmArtifacts {
@@ -294,7 +324,13 @@ async fn run_one_shot_llm(
         tokenizer,
         user_tokens,
         model_name,
-    } = load_llm_artifacts(&model, Some(&prompt), capacity, ignore_eos)?;
+    } = load_llm_artifacts(
+        &model,
+        Some(&prompt),
+        capacity,
+        ignore_eos,
+        quantization_seed,
+    )?;
 
     // The window this run needs, which may be shorter than the capacity the parameters cover.
     let window = user_tokens.len() + max_new_tokens;
@@ -318,7 +354,7 @@ async fn run_one_shot_llm(
             }
             None => {
                 let (mut prover_ctx, mut verifier_ctx) = driver
-                    .context::<F, Pcs>()
+                    .context::<F, Pcs>(&fresh.srs)
                     .context("generating contexts for LLM")?
                     .with_max_context(window);
                 prover_ctx.setup.model = model_id.clone();
@@ -436,13 +472,20 @@ fn load_llm_artifacts(
     prompt: Option<&str>,
     capacity: Capacity,
     ignore_eos: bool,
+    quantization_seed: u64,
 ) -> anyhow::Result<LlmArtifacts> {
     let (names, tokens, tokenizer, driver) = match model {
         LlmModel::Gguf { model_path } => {
             let raw = RawGGUF::new(model_path.clone());
             let model_names = raw.model_metadata()?;
-            let (driver, tokenizer, user_tokens) =
-                build_driver_from_names(model_names.clone(), raw, prompt, capacity, ignore_eos)?;
+            let (driver, tokenizer, user_tokens) = build_driver_from_names(
+                model_names.clone(),
+                raw,
+                prompt,
+                capacity,
+                ignore_eos,
+                quantization_seed,
+            )?;
             (model_names, user_tokens, tokenizer, driver)
         }
         LlmModel::Safetensors {
@@ -456,8 +499,14 @@ fn load_llm_artifacts(
                 config_path.clone().expect("config"),
             );
             let model_names = raw.model_metadata()?;
-            let (driver, tokenizer, user_tokens) =
-                build_driver_from_names(model_names.clone(), raw, prompt, capacity, ignore_eos)?;
+            let (driver, tokenizer, user_tokens) = build_driver_from_names(
+                model_names.clone(),
+                raw,
+                prompt,
+                capacity,
+                ignore_eos,
+                quantization_seed,
+            )?;
             (model_names, user_tokens, tokenizer, driver)
         }
     };
@@ -481,6 +530,7 @@ fn build_driver_from_names<DataFormat: Display>(
     prompt: Option<&str>,
     capacity: Capacity,
     ignore_eos: bool,
+    quantization_seed: u64,
 ) -> anyhow::Result<(Driver<Element>, HFTokenizer, Vec<Token>)>
 where
     GPT2: TokenizerLoader<DataFormat>,
@@ -498,7 +548,7 @@ where
             let capacity = capacity.resolve(user_tokens.len());
             let mut driver = Driver::load_from_model(GPT2::new(), &raw, Some(capacity))?;
             driver.with_ignore_eos(ignore_eos);
-            let driver = driver.into_provable_llm(None)?.0;
+            let driver = driver.into_provable_llm(quantization_seed, None)?.0;
             Ok((driver, tokenizer, user_tokens))
         }
         DetectedModel::Gemma3 => {
@@ -507,7 +557,7 @@ where
             let capacity = capacity.resolve(user_tokens.len());
             let mut driver = Driver::load_from_model(Gemma3::new(), &raw, Some(capacity))?;
             driver.with_ignore_eos(ignore_eos);
-            let driver = driver.into_provable_llm(None)?.0;
+            let driver = driver.into_provable_llm(quantization_seed, None)?.0;
             Ok((driver, tokenizer, user_tokens))
         }
     }

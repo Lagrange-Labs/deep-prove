@@ -42,12 +42,13 @@ use crate::{
         to_quantized,
     },
     quantization::{InferenceObserver, InferenceTracker, ModelMetadata, ToElement},
+    srs::SrsSource,
     tensor::{TensorHandle, TensorTypeParam, WrappedTensor},
     verify,
 };
 use anyhow::{Context, anyhow, ensure};
 use ark_ff::PrimeField;
-use ark_std::rand::Rng;
+use ark_std::rand::{Rng, SeedableRng, rngs::StdRng};
 use dp_crypto::arkyper::{CommitmentScheme, transcript::blake3::Blake3Transcript};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -152,6 +153,11 @@ where
     pub(crate) padding_mode: PaddingMode,
     /// If set, generate tokens up to max_window, without stopping on EOS.
     pub(crate) ignore_eos: bool,
+    /// The seed quantization calibration drew its random input from, recorded in the proving
+    /// parameters so that a later run can re-derive the same quantized model. `None` before
+    /// quantization, and after a calibration that drew no randomness.
+    #[serde(default)]
+    pub(crate) quantization_seed: Option<u64>,
 }
 
 impl<N: TensorTypeParam> Driver<N> {
@@ -189,22 +195,26 @@ impl Driver<f32> {
             max_context,
             padding_mode: PaddingMode::NoPadding,
             ignore_eos: false,
+            quantization_seed: None,
         })
     }
 
-    /// Quantizes and pads this model.
+    /// Quantizes and pads this model, calibrating it over a random sequence drawn from
+    /// `quantization_seed`. The same seed yields the same quantized model.
     ///
     /// The result can be serialized and deserialized at will to serve
     /// inference+proving for this model.
     pub fn into_provable_llm<'a>(
         self,
+        quantization_seed: u64,
         mut pipeline_config: Option<PipelineConfig<'a, InferenceObserver>>,
     ) -> anyhow::Result<(Driver<Element>, ModelMetadata)> {
         let numel = self.max_context.unwrap_or(self.md.context_length());
         let n_inputs = 1;
+        let mut rng = StdRng::seed_from_u64(quantization_seed);
         let representative_inputs = (0..n_inputs)
             .map(|_| {
-                self.random_sequence(numel)
+                self.random_sequence(numel, &mut rng)
                     .into_iter()
                     .map(|t| t.as_number::<f32>())
                     .collect::<Vec<_>>()
@@ -233,12 +243,16 @@ impl Driver<f32> {
                 max_context: self.max_context,
                 padding_mode: PaddingMode::Padding,
                 ignore_eos: self.ignore_eos,
+                quantization_seed: Some(quantization_seed),
             },
             metadata,
         ))
     }
 
     /// Quantizes and pads this model using a specific pipeline configuration.
+    ///
+    /// No quantization seed is recorded: whatever calibration data the strategy holds was chosen
+    /// by the caller.
     ///
     /// The result can be serialized and deserialized at will to serve
     /// inference+proving for this model.
@@ -262,11 +276,14 @@ impl Driver<f32> {
                 max_context: self.max_context,
                 padding_mode: PaddingMode::Padding,
                 ignore_eos: self.ignore_eos,
+                quantization_seed: None,
             },
             metadata,
         ))
     }
 
+    /// Adapts this model with `M`'s transform, then quantizes and pads it. Calibration runs over a
+    /// fixed representative prompt, so it draws no randomness and records no seed.
     pub fn into_provable_llm_with_transform<M: FPTransformModel>(
         self,
         tokeniser: &HFTokenizer,
@@ -299,6 +316,7 @@ impl Driver<f32> {
                 max_context,
                 padding_mode: PaddingMode::Padding,
                 ignore_eos,
+                quantization_seed: None,
             },
             metadata,
         ))
@@ -340,9 +358,8 @@ where
         self.ignore_eos = ignore_eos;
     }
 
-    /// Returns a sequence of `len` random tokens.
-    pub fn random_sequence(&self, len: usize) -> Vec<Token> {
-        let mut rng = crate::rng_from_env_or_random();
+    /// Returns a sequence of `len` random tokens drawn from `rng`.
+    pub fn random_sequence(&self, len: usize, rng: &mut impl Rng) -> Vec<Token> {
         (0..len)
             .map(|_| Token::from(rng.gen_range(0..self.md.vocab_size())))
             .collect()
@@ -715,12 +732,13 @@ impl Driver<Element> {
     /// The identity of the proving parameters this driver generates — and, equally, the identity
     /// of the parameters it can reuse.
     ///
-    /// Cheap and side-effect free: it reads the driver's own shapes and capacity plus the process
-    /// environment, generating nothing. That is what lets a prove run that loads saved parameters
+    /// Cheap and side-effect free: it reads the driver's own shapes, capacity and quantization
+    /// seed, generating nothing. That is what lets a prove run that loads saved parameters
     /// check them against what it is about to prove, which generating a context to compare
     /// against would defeat the point of.
     pub fn setup_id<PCS: CommitmentScheme>(&self) -> SetupId {
-        SetupId::current::<PCS>(self.model.input_shapes()).with_capacity(self.context_capacity())
+        SetupId::current::<PCS>(self.model.input_shapes(), self.quantization_seed)
+            .with_capacity(self.context_capacity())
     }
 
     /// Compute the set of contexts necessary for all the possible input shapes of the LLM.
@@ -729,6 +747,7 @@ impl Driver<Element> {
     /// entry `HashMap` returned by this method identified by the key `self.get_max_poly_size_for_input(input_len)`
     pub fn compute_all_contexts<F, PCS>(
         &self,
+        srs: &SrsSource,
     ) -> anyhow::Result<(ProverContext<'_, F, PCS>, LLMVerifierContext<F, PCS>)>
     where
         F: PrimeField + crate::mapped::MappableElement,
@@ -748,10 +767,10 @@ impl Driver<Element> {
 
         let (mut prover_ctx, mut verifier_ctx) = self
             .model
-            .generate_contexts_for_input_shapes(max_input_shapes)?;
+            .generate_contexts_for_input_shapes(max_input_shapes, srs)?;
         // The model's own shapes say `[1]` — tokens are fed one at a time — so the capacity the
         // parameters are tied to is the driver's, and only the driver knows it.
-        let setup = self.setup_id::<PCS>();
+        let setup = self.setup_id::<PCS>().with_srs(srs.kind());
         prover_ctx.setup = setup.clone();
         verifier_ctx.setup = setup;
         Ok((
@@ -765,9 +784,11 @@ impl Driver<Element> {
         ))
     }
 
-    /// Create the prover & verifier for a given model
+    /// Create the prover & verifier for a given model, drawing the commitment scheme's SRS from
+    /// `srs`.
     pub fn context<F, PCS>(
         &self,
+        srs: &SrsSource,
     ) -> anyhow::Result<(ProverContext<'static, F, PCS>, LLMVerifierContext<F, PCS>)>
     where
         F: PrimeField + crate::mapped::MappableElement,
@@ -777,9 +798,9 @@ impl Driver<Element> {
             "Generating context for model with {} layers",
             self.model.graph.node_count()
         );
-        let (mut prover_ctx, mut verifier_ctx) = self.model.generate_contexts()?;
+        let (mut prover_ctx, mut verifier_ctx) = self.model.generate_contexts(srs)?;
         // See `compute_all_contexts`: the capacity has to come from the driver.
-        let setup = self.setup_id::<PCS>();
+        let setup = self.setup_id::<PCS>().with_srs(srs.kind());
         prover_ctx.setup = setup.clone();
         verifier_ctx.setup = setup;
         Ok((
@@ -999,9 +1020,11 @@ mod test {
             &RawGGUF::new(model_path.clone()),
             Some(MAX_CONTEXT),
         )?
-        .into_provable_llm(None)?;
+        .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
-        let (prover_ctx, verifier_ctx) = driver.context::<F, Pcs>()?.with_max_context(MAX_CONTEXT);
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(MAX_CONTEXT);
 
         driver.model.describe();
 
@@ -1061,7 +1084,7 @@ mod test {
             &RawGGUF::new(model_path.clone()),
             Some(MAX_CONTEXT),
         )?
-        .into_provable_llm(None)?;
+        .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
         let sentence = "The sky is";
         let tokenizer = GPT2::new().load_tokenizer(&RawGGUF::new(model_path))?;
@@ -1101,7 +1124,7 @@ mod test {
         let mut ignoring_driver = stopping_driver.clone();
         ignoring_driver.with_ignore_eos(true);
         let (prover_ctx, verifier_ctx) = ignoring_driver
-            .context::<F, Pcs>()?
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
             .with_max_context(MAX_CONTEXT);
         let input_tensor = ignoring_driver.tokens_to_tensor(&user_tokens)?;
         let mut store = GenStore::default();
@@ -1134,8 +1157,10 @@ mod test {
         let model_path = file_cache::from_cache("toy_gpt2.gguf")?;
         let (driver, _metadata) =
             Driver::load_from_model(GPT2::new(), &RawGGUF::new(model_path.clone()), Some(10))?
-                .into_provable_llm(None)?;
-        let (prover_ctx, _) = driver.context::<F, Pcs>()?.with_max_context(10);
+                .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+        let (prover_ctx, _) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(10);
 
         let pctx = bincode::serde::encode_to_vec(&prover_ctx, bincode::config::standard())?;
         let (deser_prover_ctx, _): (ProverContext<F, Pcs>, _) =
@@ -1154,7 +1179,7 @@ mod test {
         let model_path = file_cache::from_cache("gpt2.Q2_K.gguf")?;
         let (driver, _metadata) =
             Driver::load_from_model(GPT2::new(), &RawGGUF::new(model_path), Some(CAPACITY))?
-                .into_provable_llm(None)?;
+                .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
         let setup = driver.setup_id::<Pcs>();
         assert_eq!(setup.input_shapes, vec![Shape::from(vec![1usize])]);
@@ -1183,8 +1208,8 @@ mod test {
         println!("model path: {:?}", model_path);
 
         let raw = RawGGUF::new(model_path.clone());
-        let (driver, _metadata) =
-            Driver::load_from_model(GPT2::new(), &raw, Some(10))?.into_provable_llm(None)?;
+        let (driver, _metadata) = Driver::load_from_model(GPT2::new(), &raw, Some(10))?
+            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
         test_llm_driver_inference_inner(raw, driver)
     }
 
@@ -1194,8 +1219,8 @@ mod test {
         init_test_logging("debug");
         let raw = RawSafeTensors::from_hugging_face_cached(GPT2_SAFE_MODEL)?;
 
-        let (driver, _metadata) =
-            Driver::load_from_model(GPT2::new(), &raw, Some(10))?.into_provable_llm(None)?;
+        let (driver, _metadata) = Driver::load_from_model(GPT2::new(), &raw, Some(10))?
+            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
         test_llm_driver_inference_inner(raw, driver)
     }
 
@@ -1267,7 +1292,7 @@ mod test {
         let gguf = RawGGUF::new(model_path.clone());
         let (driver, _metadata) =
             Driver::load_from_model(Gemma3::new(), &gguf, Some(CONTEXT_SIZE))?
-                .into_provable_llm(None)?;
+                .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
         println!("LLM DRIVER: config: {:?}", driver.md.config);
 
@@ -1314,10 +1339,11 @@ mod test {
             let gguf = RawGGUF::new(model_path.clone());
             let (driver, _metadata) =
                 Driver::load_from_model(Gemma3::new(), &gguf, Some(MAX_CONTEXT))?
-                    .into_provable_llm(None)?;
+                    .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
-            let (prover_ctx, verifier_ctx) =
-                driver.context::<F, Pcs>()?.with_max_context(MAX_CONTEXT);
+            let (prover_ctx, verifier_ctx) = driver
+                .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+                .with_max_context(MAX_CONTEXT);
 
             Ok((driver, prover_ctx, verifier_ctx))
         })?;
@@ -1381,9 +1407,11 @@ mod test {
 
         let raw = RawSafeTensors::from_hugging_face_cached(LLAMA2_SAFE_MODEL)?;
         let (driver, _metadata) = Driver::load_from_model(Llama2::new(), &raw, Some(MAX_CONTEXT))?
-            .into_provable_llm(None)?;
+            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
-        let (prover_ctx, verifier_ctx) = driver.context::<F, Pcs>()?.with_max_context(MAX_CONTEXT);
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(MAX_CONTEXT);
 
         driver.model.describe();
 

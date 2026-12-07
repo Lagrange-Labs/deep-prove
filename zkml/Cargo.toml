@@ -46,11 +46,14 @@ gpu = [
 ahash = "0.8.12"
 anyhow.workspace = true
 ark-bn254.workspace = true
+ark-ec.workspace = true
 ark-ff.workspace = true
+ark-poly-commit.workspace = true
 ark-serialize.workspace = true
 ark-std.workspace = true
 average = { version = "0.16.0", features = ["std"] }
 bincode.workspace = true
+blake2.workspace = true
 burn = { git = "https://github.com/tracel-ai/burn.git", rev = "c071730459a135b4d06ad0e14c8a0e5771e5ba58", default-features = false }
 burn-cubecl = { git = "https://github.com/tracel-ai/burn.git", rev = "c071730459a135b4d06ad0e14c8a0e5771e5ba58", default-features = false, optional = true }
 burn-fusion = { git = "https://github.com/tracel-ai/burn.git", rev = "c071730459a135b4d06ad0e14c8a0e5771e5ba58", default-features = false, optional = true }

@@ -1303,7 +1303,7 @@ mod test {
 
         let trace = model.run(inputs, &mut Default::default()).unwrap();
         let (prover_ctx, verifier_ctx) = model
-            .generate_contexts::<F, Pcs>()
+            .generate_contexts::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())
             .expect("unable to generate contexts");
 
         let mut lock = MIN_CHUNK_SIZE.write();
