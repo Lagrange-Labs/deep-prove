@@ -33,7 +33,7 @@ For every layer in the graph we run a specialised protocol:
 
 Per-layer claims chain back-to-front in a GKR-style composition, producing a single end-to-end proof.
 
-The polynomial commitment scheme used in the public binaries is **HyperKZG**, built on top of [arkworks](https://arkworks.rs/) and therefore generic over any pairing-friendly curve. The CPU build defaults to BN254; the GPU build (`--features cuda`) is currently BN254-only.
+The polynomial commitment scheme used in the public binaries is **HyperKZG**, built on top of [arkworks](https://arkworks.rs/), over **BLS12-381**, on the CPU or with `--features cuda` on the GPU. The whole proof runs over the curve's scalar field, so the curve is named in one place, `zkml/src/curve.rs`. BLS12-381 replaced BN254, which the improved number-field-sieve attacks bring down to about 100 bits of security: parameters, verifying keys and proofs made before the switch are refused and must be regenerated.
 
 ## Documentation
 
@@ -190,18 +190,53 @@ trapdoor nobody knows as long as one participant was honest:
 ```bash
 cargo run --release --bin bench-llm -- \
   --model gpt2 --hf openai-community/gpt2 --sequence 64 \
-  --srs-ceremony ppot_0080_20.ptau --srs-ceremony-digest <128 hex characters> \
+  --srs-ceremony zcash_powersoftau_challenge \
+  --srs-ceremony-digest 5e0b8e2d6e421e114f7fb9cf87191c96cffe028d6a2ee23779e9accaa81eb04f \
   --save-params setup
 ```
 
-The file is a snarkjs `.ptau` transcript over BN254, such as the Perpetual Powers of Tau files
-(`ppot_0080_<k>.ptau`, published by PSE). It must hold at least `2^v + 1` G1 powers, where `v` is
-the largest number of variables of a committed polynomial chunk; GPT-2 needs `k = 20`, and the
-error message names the requirement if the file is too small. Pass the BLAKE2b-512 digest the
-ceremony published for the file (`b2sum` prints it): without it the file is still checked to be a
-consistent set of powers, but not tied to the public ceremony. The transcript name and digest are
-recorded in the parameters, and `verify` reports them. The worker's `setup` and `one-shot` take the
-same flags.
+The file is a BLS12-381 transcript in the uncompressed "challenge" format of the Zcash
+`powersoftau` tool. It must hold at least `2^v + 1` G1 powers, where `v` is the largest number of
+variables of a committed polynomial chunk: polynomials are committed in chunks of `2^20`
+coefficients, so `v = 20` for GPT-2, and the error message names the requirement if the file is
+too small. Pass the SHA-256 digest of the file (`sha256sum` prints it): without it the file is
+still checked to be a consistent set of powers, but not tied to the public ceremony. The
+transcript name and digest are recorded in the parameters, and `verify` reports them. The worker's
+`setup` and `one-shot` take the same flags.
+
+Two ceremonies publish files in this format:
+
+- **Zcash's Powers of Tau** (2018, 87 participants and a random beacon, `2^21` powers: enough for
+  chunks of up to 21 variables). Its transcript is the concatenation of every round's uncompressed
+  accumulator and public key, 107.5 GB, on the
+  [Internet Archive](https://archive.org/details/transcript_201804); the
+  [attestations](https://github.com/ZcashFoundation/powersoftau-attestations) list each round's
+  response hash. The final challenge is the hash of the beacon's response (attestation 0088)
+  followed by the last round's accumulator, 1.2 GB:
+
+  ```bash
+  curl -fLO https://archive.org/download/transcript_201804/transcript
+  sha1sum transcript  # da57abe02c34991b5dac659b53a9d77c61565d6d, as listed by the Internet Archive
+  # Optional, to check the ceremony itself: `cargo run --release --bin verify` from
+  # https://github.com/ebfull/powersoftau, in the directory holding `transcript`, replays every
+  # round and prints each response hash, the last one being the beacon's.
+  BEACON=88dc1dc6914e44568e8511eace177e6ecd9da9a9bd8f67e4c0c9f215b517db4d1d54a755d051978dbb85ef947918193c93cd4cf4c99c0dc5a767d4eeb10047a4
+  printf "$(echo $BEACON | sed 's/../\\x&/g')" > zcash_powersoftau_challenge
+  tail -c +106300550401 transcript | head -c 1207959648 >> zcash_powersoftau_challenge
+  sha256sum zcash_powersoftau_challenge  # 5e0b8e2d6e421e114f7fb9cf87191c96cffe028d6a2ee23779e9accaa81eb04f
+  ```
+
+  Fetching only the last accumulator, with `curl -r 106300550400-107508510047`, gives the same
+  file without the 107 GB download, but then nothing ties those bytes to the published transcript
+  but the digest above.
+- **Filecoin's Perpetual Powers of Tau** (`2^27` powers), `challenge_19`, 77 GB, from
+  `https://trusted-setup.filecoin.io/phase1/challenge_19`, with SHA-256
+  `7f311127652a83e3499e7d5e6c9a3dd78f6cb4bd27ea9ce8c1af3818a97adc8f` (as published by
+  [Avail](https://github.com/availproject/avail-srs)). Only needed for chunks of more than 21
+  variables.
+
+The compressed "response" files of these ceremonies, and the `phase1radix2m*` files (Lagrange
+basis), are not supported.
 
 A run may use a shorter context window than the parameters were generated for, but not a longer
 one, and not a different capacity: `--max-context` must match what was saved.

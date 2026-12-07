@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ark_bn254::Bn254;
+use ark_bls12_381::Bls12_381;
 use ark_std::rand::{
     SeedableRng,
     rngs::{OsRng, StdRng},
@@ -38,7 +38,7 @@ pub enum SrsSource {
     /// the seed can forge proofs. For tests and development only.
     Pinned(#[debug("<redacted>")] [u8; 32]),
     /// The output of a public powers-of-tau ceremony. Sound without trusting anyone, as long as
-    /// one ceremony participant was honest. HyperKZG over BN254 only.
+    /// one ceremony participant was honest. HyperKZG over BLS12-381 only.
     Ceremony(Ceremony),
 }
 
@@ -49,9 +49,9 @@ pub enum SrsKind {
     Fresh,
     #[display("pinned trapdoor (INSECURE)")]
     Pinned,
-    /// A ceremony transcript: its file name, and its BLAKE2b-512 digest in hex, which is what to
-    /// compare against the digest the ceremony published.
-    #[display("ceremony {name} (BLAKE2b {digest})")]
+    /// A ceremony transcript: its file name, and its SHA-256 digest in hex, which is what to
+    /// compare against the digest published for it.
+    #[display("ceremony {name} (SHA-256 {digest})")]
     Ceremony { name: String, digest: String },
 }
 
@@ -85,9 +85,9 @@ impl SrsSource {
         Self::Pinned(seed)
     }
 
-    /// The ceremony transcript at `path`, checked against `expected_digest` (BLAKE2b-512) when
-    /// given. See [`Ceremony::open`].
-    pub fn ceremony(path: impl AsRef<Path>, expected_digest: Option<[u8; 64]>) -> Result<Self> {
+    /// The ceremony transcript at `path`, checked against `expected_digest` (SHA-256) when given.
+    /// See [`Ceremony::open`].
+    pub fn ceremony(path: impl AsRef<Path>, expected_digest: Option<[u8; 32]>) -> Result<Self> {
         Ok(Self::Ceremony(Ceremony::open(path, expected_digest)?))
     }
 
@@ -119,17 +119,19 @@ impl SrsSource {
 /// the setup. `--srs-ceremony` removes that trust.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct SrsArgs {
-    /// Load the SRS from a powers-of-tau ceremony transcript in snarkjs `.ptau` format, e.g. one
-    /// of the BN254 Perpetual Powers of Tau files. Nobody knows its trapdoor, so the parameters
-    /// need no trusted setup party. It must hold at least as many powers as the model needs.
-    #[arg(long, value_name = "PTAU", conflicts_with = "kzg_trapdoor_file")]
+    /// Load the SRS from a BLS12-381 powers-of-tau ceremony transcript, in the uncompressed
+    /// challenge format of the Zcash `powersoftau` tool, e.g. Zcash's final challenge (`2^21`
+    /// powers) or Filecoin's `challenge_19` (`2^27`). Nobody knows its trapdoor, so the
+    /// parameters need no trusted setup party. It must hold at least as many powers as the model
+    /// needs.
+    #[arg(long, value_name = "TRANSCRIPT", conflicts_with = "kzg_trapdoor_file")]
     pub srs_ceremony: Option<PathBuf>,
 
-    /// The BLAKE2b-512 digest (128 hex characters, as printed by `b2sum`) the ceremony published
-    /// for the `--srs-ceremony` file. Without it the file is checked to be well-formed, but not
-    /// tied to the public ceremony.
-    #[arg(long, value_name = "PTAU_DIGEST", requires = "srs_ceremony", value_parser = parse_digest)]
-    pub srs_ceremony_digest: Option<[u8; 64]>,
+    /// The SHA-256 digest (64 hex characters, as printed by `sha256sum`) published for the
+    /// `--srs-ceremony` file. Without it the file is checked to be well-formed, but not tied to
+    /// the public ceremony.
+    #[arg(long, value_name = "SHA256", requires = "srs_ceremony", value_parser = parse_digest)]
+    pub srs_ceremony_digest: Option<[u8; 32]>,
 
     /// INSECURE, for development only: file holding a 32-byte hex seed to derive the KZG
     /// trapdoor from, making the SRS reproducible. Anyone holding it can forge proofs.
@@ -156,11 +158,11 @@ impl SrsArgs {
     }
 }
 
-fn parse_digest(hex_digest: &str) -> Result<[u8; 64], String> {
+fn parse_digest(hex_digest: &str) -> Result<[u8; 32], String> {
     hex::decode(hex_digest.trim())
         .map_err(|e| e.to_string())?
         .try_into()
-        .map_err(|bytes: Vec<u8>| format!("expected 64 bytes, found {}", bytes.len()))
+        .map_err(|bytes: Vec<u8>| format!("expected 32 bytes, found {}", bytes.len()))
 }
 
 /// Building a commitment scheme's setup from an [`SrsSource`].
@@ -191,7 +193,7 @@ impl<T: CommitmentScheme> SrsSetup for T {
     }
 }
 
-impl SrsSetup for HyperKZG<Bn254> {
+impl SrsSetup for HyperKZG<Bls12_381> {
     fn srs_setup(
         srs: &SrsSource,
         max_num_vars: usize,
@@ -204,7 +206,7 @@ impl SrsSetup for HyperKZG<Bn254> {
 }
 
 #[cfg(feature = "cuda")]
-impl SrsSetup for dp_crypto::arkyper::HyperKZGGpu<Bn254> {
+impl SrsSetup for dp_crypto::arkyper::HyperKZGGpu<Bls12_381> {
     fn srs_setup(
         srs: &SrsSource,
         max_num_vars: usize,

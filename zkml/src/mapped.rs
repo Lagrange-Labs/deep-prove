@@ -58,9 +58,8 @@ pub unsafe trait MappableElement: Copy + Send + Sync + 'static {}
 // 3. No pointers, provenance, interior mutability, or `Drop`: `i64` is a primitive integer.
 unsafe impl MappableElement for i64 {}
 
-// SAFETY, for each field `Fr` below:
-// `Fr` is `Fp<MontBackend<FrConfig, 4>, 4>` (true of both the BLS12-381 and BN254 scalar fields),
-// declared as
+// SAFETY:
+// `ark_bls12_381::Fr` is `Fp<MontBackend<FrConfig, 4>, 4>`, declared as
 // `pub struct Fp<P: FpConfig<N>, const N: usize>(pub BigInt<N>, pub PhantomData<P>)`, and
 // `BigInt<N>` is `pub struct BigInt<const N: usize>(pub [u64; N])`. Both fields are public, so
 // this reasoning rests on the declared shape rather than on inference.
@@ -80,29 +79,17 @@ unsafe impl MappableElement for i64 {}
 // damaged or foreign file could decode to a non-canonical element: wrong arithmetic, not
 // undefined behaviour. Keeping the backing file process-local is what addresses that, and it is
 // the caller's concern rather than this trait's.
-macro_rules! mappable_field {
-    ($fr:ty) => {
-        unsafe impl MappableElement for $fr {}
+unsafe impl MappableElement for ark_bls12_381::Fr {}
 
-        const _: () = assert!(
-            mem::size_of::<$fr>() == mem::size_of::<[u64; 4]>(),
-            concat!(
-                stringify!($fr),
-                " is no longer exactly its [u64; 4] limbs; the `MappableElement` impl's \
-                 no-padding obligation no longer holds"
-            )
-        );
-        const _: () = assert!(
-            mem::align_of::<$fr>() == mem::align_of::<[u64; 4]>(),
-            concat!(stringify!($fr), " alignment no longer matches its limbs")
-        );
-    };
-}
-
-mappable_field!(ark_bls12_381::Fr);
-// Only for the snarkjs ceremony test in `params.rs`, until the ceremony loader moves to
-// BLS12-381.
-mappable_field!(ark_bn254::Fr);
+const _: () = assert!(
+    mem::size_of::<ark_bls12_381::Fr>() == mem::size_of::<[u64; 4]>(),
+    "ark_bls12_381::Fr is no longer exactly its [u64; 4] limbs; the `MappableElement` impl's \
+     no-padding obligation no longer holds"
+);
+const _: () = assert!(
+    mem::align_of::<ark_bls12_381::Fr>() == mem::align_of::<[u64; 4]>(),
+    "ark_bls12_381::Fr alignment no longer matches its limbs"
+);
 
 /// Reinterpret `values` as the bytes backing them.
 ///

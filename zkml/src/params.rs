@@ -579,21 +579,17 @@ mod tests {
     /// records which transcript it came from.
     #[test]
     fn proves_with_a_ceremony_srs() {
-        // The ceremony loader still reads BN254 snarkjs transcripts only.
-        type F = ark_bn254::Fr;
-        type Pcs = dp_crypto::arkyper::HyperKZG<ark_bn254::Bn254>;
-
         let dir = tempfile::tempdir().unwrap();
-        let ptau = dir.path().join("ceremony.ptau");
-        crate::srs::ceremony_tests::write_ptau(&ptau, F::from(987654321u64), 16, None);
-        let srs = SrsSource::ceremony(&ptau, None).unwrap();
+        let transcript = dir.path().join("challenge");
+        crate::srs::ceremony_tests::write_transcript(&transcript, F::from(987654321u64), 16, None);
+        let srs = SrsSource::ceremony(&transcript, None).unwrap();
 
         let (model, inputs, mut store) = quantized();
         let padded = crate::padding::pad_model(model.clone()).unwrap();
         let (prover_ctx, verifier_ctx) = padded.generate_contexts::<F, Pcs>(&srs).unwrap();
         assert!(matches!(
             prover_ctx.setup.srs,
-            Some(crate::srs::SrsKind::Ceremony { ref name, .. }) if name == "ceremony.ptau"
+            Some(crate::srs::SrsKind::Ceremony { ref name, .. }) if name == "challenge"
         ));
 
         let input_tensors = padded.prepare_inputs(inputs).unwrap();
