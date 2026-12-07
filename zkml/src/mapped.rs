@@ -4,7 +4,7 @@
 //! heap. It is written once through [`MappedVecBuilder`] and is read-only afterwards.
 //!
 //! The motivation is the committed model polynomials: for GPT-2 they occupy ~8.5 GiB of
-//! `Vec<ark_bn254::Fr>` that is written once during context generation and then only ever read
+//! `Vec<F>` of field elements that is written once during context generation and then only ever read
 //! (once per element, sequentially, in adjacent pairs, by the sumcheck's first round). Moving
 //! those bytes into a file mapping turns unevictable anonymous memory into reclaimable page
 //! cache.
@@ -58,8 +58,9 @@ pub unsafe trait MappableElement: Copy + Send + Sync + 'static {}
 // 3. No pointers, provenance, interior mutability, or `Drop`: `i64` is a primitive integer.
 unsafe impl MappableElement for i64 {}
 
-// SAFETY:
-// `ark_bn254::Fr` is `Fp<MontBackend<FrConfig, 4>, 4>`, declared as
+// SAFETY, for each field `Fr` below:
+// `Fr` is `Fp<MontBackend<FrConfig, 4>, 4>` (true of both the BLS12-381 and BN254 scalar fields),
+// declared as
 // `pub struct Fp<P: FpConfig<N>, const N: usize>(pub BigInt<N>, pub PhantomData<P>)`, and
 // `BigInt<N>` is `pub struct BigInt<const N: usize>(pub [u64; N])`. Both fields are public, so
 // this reasoning rests on the declared shape rather than on inference.
@@ -79,17 +80,29 @@ unsafe impl MappableElement for i64 {}
 // damaged or foreign file could decode to a non-canonical element: wrong arithmetic, not
 // undefined behaviour. Keeping the backing file process-local is what addresses that, and it is
 // the caller's concern rather than this trait's.
-unsafe impl MappableElement for ark_bn254::Fr {}
+macro_rules! mappable_field {
+    ($fr:ty) => {
+        unsafe impl MappableElement for $fr {}
 
-const _: () = assert!(
-    mem::size_of::<ark_bn254::Fr>() == mem::size_of::<[u64; 4]>(),
-    "ark_bn254::Fr is no longer exactly its [u64; 4] limbs; the `MappableElement` impl's \
-     no-padding obligation no longer holds"
-);
-const _: () = assert!(
-    mem::align_of::<ark_bn254::Fr>() == mem::align_of::<[u64; 4]>(),
-    "ark_bn254::Fr alignment no longer matches its limbs"
-);
+        const _: () = assert!(
+            mem::size_of::<$fr>() == mem::size_of::<[u64; 4]>(),
+            concat!(
+                stringify!($fr),
+                " is no longer exactly its [u64; 4] limbs; the `MappableElement` impl's \
+                 no-padding obligation no longer holds"
+            )
+        );
+        const _: () = assert!(
+            mem::align_of::<$fr>() == mem::align_of::<[u64; 4]>(),
+            concat!(stringify!($fr), " alignment no longer matches its limbs")
+        );
+    };
+}
+
+mappable_field!(ark_bls12_381::Fr);
+// Only for the snarkjs ceremony test in `params.rs`, until the ceremony loader moves to
+// BLS12-381.
+mappable_field!(ark_bn254::Fr);
 
 /// Reinterpret `values` as the bytes backing them.
 ///
@@ -570,7 +583,7 @@ mod tests {
     use crate::rng_from_env_or_random;
     use ark_std::UniformRand;
 
-    type Fr = ark_bn254::Fr;
+    type Fr = crate::curve::F;
 
     fn scratch() -> std::path::PathBuf {
         std::env::temp_dir().join("zkml-mapped-vec-tests")

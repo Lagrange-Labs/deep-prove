@@ -1021,7 +1021,7 @@ mod test {
     use ndarray::{Array, Ix2, Order};
     use rayon::slice::{ParallelSlice, ParallelSliceMut};
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     use crate::{
         rng_from_env_or_random, testing::random_field_vector, to_bit_sequence_le, to_field,

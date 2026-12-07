@@ -892,7 +892,7 @@ mod tests {
     use itertools::Itertools;
     use proptest::prelude::*;
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     #[test]
     fn test_max_pool_zerocheck() {

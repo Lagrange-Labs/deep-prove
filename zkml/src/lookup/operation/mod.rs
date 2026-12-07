@@ -347,7 +347,7 @@ pub(crate) mod lookup_test_utils {
     use ark_std::rand::Rng;
     use itertools::{Itertools, izip};
 
-    use ark_bn254::Fr as F;
+    use crate::curve::F;
 
     use super::*;
 

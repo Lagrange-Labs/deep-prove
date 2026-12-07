@@ -596,7 +596,7 @@ mod tests {
     use crate::quantization::ToElement;
 
     use super::*;
-    use ark_bn254::Fr as F;
+    use crate::curve::F;
     use proptest::prelude::*;
 
     impl ChunkingInfo {

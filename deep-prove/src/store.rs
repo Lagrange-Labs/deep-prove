@@ -2,8 +2,6 @@
 #![allow(clippy::manual_async_fn)]
 
 use anyhow::{Context, bail};
-use ark_bn254::Bn254;
-use dp_crypto::arkyper::HyperKZG;
 use exponential_backoff::Backoff;
 use futures::StreamExt;
 use memmap2::Mmap;
@@ -53,8 +51,8 @@ pub struct ModelKey {
     pub scaling_input_hash: Option<String>,
 }
 
-type F = ark_bn254::Fr;
-type Pcs = HyperKZG<Bn254>;
+type F = zkml::curve::F;
+type Pcs = zkml::curve::Pcs;
 
 #[derive(Serialize, Deserialize)]
 pub struct Params {

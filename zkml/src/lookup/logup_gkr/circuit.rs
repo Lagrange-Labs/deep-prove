@@ -596,7 +596,7 @@ mod tests {
     use crate::testing::random_field_vector;
     use ark_ff::{AdditiveGroup, Field};
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     use super::*;
 

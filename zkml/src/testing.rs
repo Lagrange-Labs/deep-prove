@@ -1,12 +1,10 @@
 use crate::{Element, quantization, rng_from_env_or_random, seed_from_env_or_rng};
-use ark_bn254::Bn254;
 use ark_ff::PrimeField;
 use ark_std::rand::{Rng, SeedableRng, rngs::StdRng};
-use dp_crypto::arkyper::HyperKZG;
 use itertools::Itertools;
 
 // The hasher type is chosen depending on the feature flag
-pub(crate) type Pcs = HyperKZG<Bn254>;
+pub(crate) type Pcs = crate::curve::Pcs;
 
 pub fn random_vector(n: usize) -> Vec<Element> {
     let mut rng = rng_from_env_or_random();

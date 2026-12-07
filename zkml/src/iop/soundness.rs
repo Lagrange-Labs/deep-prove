@@ -93,7 +93,7 @@ use ark_std::rand::Rng;
 use dp_crypto::{arkyper::transcript::blake3::Blake3Transcript, poly::dense::DensePolynomial};
 use tenstore::GenStore;
 
-type F = ark_bn254::Fr;
+type F = crate::curve::F;
 type T = Blake3Transcript;
 
 /// Require that `verify` rejects, reporting which obligation went unchecked if it does not.

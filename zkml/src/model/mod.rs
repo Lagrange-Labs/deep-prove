@@ -1705,7 +1705,7 @@ pub(crate) mod test {
 
     use tenstore::{GenStore, StorageKey};
 
-    pub type F = ark_bn254::Fr;
+    pub type F = crate::curve::F;
     const SELECTOR_DENSE: usize = 0;
     const SELECTOR_RELU: usize = 1;
     const SELECTOR_POOLING: usize = 2;

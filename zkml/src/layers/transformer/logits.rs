@@ -1278,7 +1278,7 @@ mod test {
         prove_model(model, &mut GenStore::default()).unwrap();
     }
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     type T = Blake3Transcript;
     type P<'a, 'b> = Prover<'a, 'b, F, T, Pcs>;

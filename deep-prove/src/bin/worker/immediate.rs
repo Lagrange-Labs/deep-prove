@@ -15,9 +15,7 @@ use std::{
 };
 
 use anyhow::Context;
-use ark_bn254::Bn254;
 use deep_prove::store::MemStore;
-use dp_crypto::arkyper::HyperKZG;
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
@@ -49,8 +47,8 @@ use zkml::{
 use crate::{LlmModelFormat, ModelFormat, RunMode};
 use deep_prove::middleware::llm::LlmOneShotOutput;
 
-type F = ark_bn254::Fr;
-type Pcs = HyperKZG<Bn254>;
+type F = zkml::curve::F;
+type Pcs = zkml::curve::Pcs;
 
 /// Run the prover once, directly feeding it the required inputs. The proofs are
 /// written to a file.

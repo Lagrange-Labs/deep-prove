@@ -206,10 +206,7 @@ mod tests {
     use anyhow::anyhow;
     use ark_ff::UniformRand;
     use ark_std::rand::{Rng, rngs::StdRng};
-    use dp_crypto::{
-        arkyper::{HyperKZG, transcript::blake3::Blake3Transcript},
-        poly::dense::DensePolynomial,
-    };
+    use dp_crypto::{arkyper::transcript::blake3::Blake3Transcript, poly::dense::DensePolynomial};
     use itertools::Itertools;
     use parking_lot::RwLockUpgradableReadGuard;
     use rstest::rstest;
@@ -225,9 +222,9 @@ mod tests {
         rng_from_env_or_random,
         tensor::CommitmentId,
     };
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
-    type Pcs = HyperKZG<ark_bn254::Bn254>;
+    type Pcs = crate::curve::Pcs;
 
     #[rstest]
     #[case::no_chunked_committed_polys(false)]

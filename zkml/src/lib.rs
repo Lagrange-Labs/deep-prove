@@ -18,6 +18,7 @@ use rayon::iter::ParallelIterator;
 use serde::{Deserialize, Serialize};
 
 mod backend;
+pub mod curve;
 mod fft;
 pub mod graph;
 pub mod inputs;
@@ -315,7 +316,7 @@ mod test {
         to_bit_sequence_le,
     };
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
     type T = Blake3Transcript;
 
     type P<'a, 'b> = Prover<'a, 'b, F, T, Pcs>;

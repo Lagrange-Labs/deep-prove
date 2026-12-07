@@ -581,6 +581,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "170433209e817da6aae2c51aa0dd443009a613425dd041ebfb2492d1c4c11a25"
 
 [[package]]
+name = "ark-bls12-381"
+version = "0.5.0"
+source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
+dependencies = [
+ "ark-ec",
+ "ark-ff 0.5.0",
+ "ark-serialize 0.5.0",
+ "ark-std 0.5.0",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "git+https://github.com/a16z/arkworks-algebra?branch=dev%2Ftwist-shout#b8f0f5129501c42c8a934f4832746d335c8f8ca1"
@@ -3245,7 +3256,6 @@ dependencies = [
  "alloy",
  "alloy-signer",
  "anyhow",
- "ark-bn254",
  "aws-config",
  "aws-sdk-marketplacemetering",
  "axum",
@@ -3510,9 +3520,10 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dp-crypto"
 version = "0.1.0"
-source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#22e8e93cd0f94a7638616a1ae22190feb0a6b275"
+source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#d96828c72bc3078b0e8ed48a88a2efc3e982d9a6"
 dependencies = [
  "anyhow",
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -3590,8 +3601,9 @@ dependencies = [
 [[package]]
 name = "ec-gpu"
 version = "0.2.0"
-source = "git+https://github.com/Lagrange-Labs/ec-gpu?branch=feat%2Fhkzg_gpu#2606f2c5eb9c3068b36778e5fdab2b1f374a6cdc"
+source = "git+https://github.com/Lagrange-Labs/ec-gpu?branch=feat%2Fhkzg_gpu#7c429be80d1510f9dc33df811dbae85660b9783e"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -3602,8 +3614,9 @@ dependencies = [
 [[package]]
 name = "ec-gpu-gen"
 version = "0.7.1"
-source = "git+https://github.com/Lagrange-Labs/ec-gpu?branch=feat%2Fhkzg_gpu#2606f2c5eb9c3068b36778e5fdab2b1f374a6cdc"
+source = "git+https://github.com/Lagrange-Labs/ec-gpu?branch=feat%2Fhkzg_gpu#7c429be80d1510f9dc33df811dbae85660b9783e"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",
@@ -6726,7 +6739,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -8135,7 +8148,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sumcheck_macro"
 version = "0.1.0"
-source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#22e8e93cd0f94a7638616a1ae22190feb0a6b275"
+source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#d96828c72bc3078b0e8ed48a88a2efc3e982d9a6"
 dependencies = [
  "itertools 0.14.0",
  "proc-macro2",
@@ -10614,6 +10627,7 @@ version = "2.0.1"
 dependencies = [
  "ahash",
  "anyhow",
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff 0.5.0",

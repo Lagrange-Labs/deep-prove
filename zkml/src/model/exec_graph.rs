@@ -469,7 +469,7 @@ mod tests {
         verify,
     };
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
     type T = Blake3Transcript;
 
     /// Utility trait to convert a serializable type `T` to bytes

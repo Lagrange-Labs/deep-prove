@@ -39,7 +39,7 @@ mod tests {
         testing::Pcs,
     };
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     use super::*;
 

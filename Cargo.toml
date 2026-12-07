@@ -16,6 +16,7 @@ tenstore = { path = "tenstore" }
 zkml = { path = "zkml" }
 
 anyhow = { version = "1.0", default-features = false }
+ark-bls12-381 = { version = "0.5.0", features = ["std"] }
 ark-bn254 = { version = "0.5.0", features = ["std"] }
 ark-ec = { version = "0.5.0", features = ["std", "parallel"] }
 ark-ff = { version = "0.5.0", features = ["std"] }
@@ -83,6 +84,7 @@ inherits = "release"
 lto = "fat"
 
 [patch.crates-io]
+ark-bls12-381 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-bn254 = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ec = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }
 ark-ff = { git = "https://github.com/a16z/arkworks-algebra", branch = "dev/twist-shout" }

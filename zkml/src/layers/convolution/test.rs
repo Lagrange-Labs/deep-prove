@@ -4,7 +4,7 @@ use ark_ff::{FftField, Field};
 use proptest::prelude::*;
 use std::{fmt::Debug, ops::Range};
 
-type F = ark_bn254::Fr;
+type F = crate::curve::F;
 
 fn split_garbage(
     fft_output: &Tensor<Element>,

@@ -2290,7 +2290,7 @@ mod test {
         testing::Pcs,
     };
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     #[test]
     fn test_default_chunking_strategy() {

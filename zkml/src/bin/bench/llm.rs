@@ -1,10 +1,5 @@
 use anyhow::{Context, bail, ensure};
-use ark_bn254::Bn254;
 use clap::{ArgGroup, Parser, ValueEnum, builder::ArgPredicate};
-#[cfg(not(feature = "cuda"))]
-use dp_crypto::arkyper::HyperKZG;
-#[cfg(feature = "cuda")]
-use dp_crypto::arkyper::hyperkzg_gpu::HyperKZGGpu;
 use libc::{RUSAGE_SELF, getrusage, rusage};
 use tenstore::GenStore;
 use timed_core::Output;
@@ -31,12 +26,12 @@ use zkml::{
     srs::SrsArgs,
 };
 
-type F = ark_bn254::Fr;
+type F = zkml::curve::F;
 // the hasher type is chosen depending on the feature flag inside the mpcs crate
 #[cfg(not(feature = "cuda"))]
-type Pcs = HyperKZG<Bn254>;
+type Pcs = zkml::curve::Pcs;
 #[cfg(feature = "cuda")]
-type Pcs = HyperKZGGpu<Bn254>;
+type Pcs = zkml::curve::GpuPcs;
 
 #[derive(Clone, Debug, ValueEnum)]
 #[clap(rename_all = "lower")]

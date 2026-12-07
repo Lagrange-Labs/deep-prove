@@ -1288,7 +1288,7 @@ mod tests {
 
     use super::*;
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     #[test]
     fn test_invalid_axes_mapping() {

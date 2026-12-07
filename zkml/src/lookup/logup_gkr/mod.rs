@@ -19,7 +19,7 @@ mod tests {
         testing::random_field_vector,
     };
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     #[test]
     fn test_logup_batch_prove() {

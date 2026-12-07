@@ -1,14 +1,13 @@
-use ark_bn254::Bn254;
-use dp_crypto::arkyper::{HyperKZG, transcript::blake3::Blake3Transcript};
+use dp_crypto::arkyper::transcript::blake3::Blake3Transcript;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use zkml::{IO, Proof as ZkmlProof, inputs::Input, iop::context::VerifierContext, verify};
 
 /// The extension field the proving system is based on.
-pub type F = ark_bn254::Fr;
+pub type F = zkml::curve::F;
 pub type T = Blake3Transcript;
-pub type Pcs = HyperKZG<Bn254>;
+pub type Pcs = zkml::curve::Pcs;
 
 /// A wrapper for a proof and its ancillaries, required by the verifying process.
 #[derive(Serialize, Deserialize)]

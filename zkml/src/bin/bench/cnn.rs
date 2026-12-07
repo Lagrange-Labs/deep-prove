@@ -1,5 +1,4 @@
-use ark_bn254::Bn254;
-use dp_crypto::arkyper::{HyperKZG, transcript::blake3::Blake3Transcript};
+use dp_crypto::arkyper::transcript::blake3::Blake3Transcript;
 use std::{fs::File, io::BufReader};
 use tenstore::GenStore;
 use timed_core::Output;
@@ -21,9 +20,9 @@ use zkml::{Element, Prover, verify};
 
 use rmp_serde::encode::to_vec_named;
 
-type F = ark_bn254::Fr;
+type F = zkml::curve::F;
 // the hasher type is chosen depending on the feature flag inside the mpcs crate
-type Pcs = HyperKZG<Bn254>;
+type Pcs = zkml::curve::Pcs;
 
 type Transcript = Blake3Transcript;
 

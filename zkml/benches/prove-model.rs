@@ -1,6 +1,5 @@
-use ark_bn254::Bn254;
 use criterion::{Criterion, criterion_group, criterion_main};
-use dp_crypto::arkyper::{HyperKZG, transcript::blake3::Blake3Transcript};
+use dp_crypto::arkyper::transcript::blake3::Blake3Transcript;
 use tenstore::GenStore;
 use zkml::{
     Element, Prover, ProverContext, Tensor,
@@ -17,8 +16,8 @@ use zkml::{
     verify,
 };
 
-type F = ark_bn254::Fr;
-type Pcs = HyperKZG<Bn254>;
+type F = zkml::curve::F;
+type Pcs = zkml::curve::Pcs;
 
 type Transcript = Blake3Transcript;
 

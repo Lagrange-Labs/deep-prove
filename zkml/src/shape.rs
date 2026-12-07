@@ -690,7 +690,7 @@ mod test {
     use itertools::izip;
     use std::panic::catch_unwind;
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     impl Shape {
         /// Converts a coordinate into an index.

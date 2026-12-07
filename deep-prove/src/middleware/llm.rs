@@ -15,7 +15,7 @@ pub type Pcs = super::v1::Pcs;
 ///
 /// The payload is bincode, which is not self-describing, so a file written by another version
 /// would otherwise be decoded into nonsense rather than refused.
-const MAGIC: &[u8; 8] = b"DPLLMPF1";
+const MAGIC: &[u8; 8] = b"DPLLMPF2";
 
 /// Informational payload persisted with the proof; `llm_response` is for logging only.
 #[derive(Serialize, Deserialize)]

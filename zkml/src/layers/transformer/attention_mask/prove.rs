@@ -387,7 +387,7 @@ mod tests {
         testing::random_field_vector,
     };
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     #[test]
     fn test_fix_lower_mle() -> anyhow::Result<()> {

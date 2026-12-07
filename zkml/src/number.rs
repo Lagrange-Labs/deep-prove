@@ -225,7 +225,7 @@ mod test {
     use ark_ff::{AdditiveGroup, Field, PrimeField, UniformRand};
     use itertools::Itertools;
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
     #[cfg(test)]
     impl_number!(F);
 }

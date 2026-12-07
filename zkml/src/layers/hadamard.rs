@@ -168,7 +168,7 @@ mod test {
     use super::*;
     use crate::{default_transcript, testing::random_field_vector};
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     #[test]
     fn test_hadamard_proving() {

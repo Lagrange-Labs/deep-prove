@@ -1023,7 +1023,7 @@ impl RopeCtx {
 // `n`` variables as:
 // - `permute_eq_poly[i] = \beta(r_c, i+1) if i is even`
 // - `permute_eq_poly[i] = -\beta(r_c, i-1) if i is odd`
-// This method evalautes `permuted_eq_poly(input)` given an input point
+// This method evaluates `permuted_eq_poly(input)` given an input point
 // with `n` coordinates and the claim point `r_c` employed to construct
 // `permuted_eq_poly`
 fn evaluate_permutation_eq_poly<F: PrimeField>(claim_point: &[F], input: &[F]) -> F {
@@ -1072,7 +1072,7 @@ mod tests {
     use proptest::prelude::*;
     use std::sync::{Arc, Mutex};
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     fn random_angles(num_angles: usize) -> Vec<f32> {
         let mut rng = rng_from_env_or_random();

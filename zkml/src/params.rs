@@ -66,14 +66,14 @@ use crate::{
 };
 
 /// File magic, last byte being a format version.
-const MAGIC: &[u8; 8] = b"ZKMLPK03";
+const MAGIC: &[u8; 8] = b"ZKMLPK04";
 
 /// File magic for verifier contexts, last byte being a format version.
-const VK_MAGIC: &[u8; 8] = b"ZKMLVK02";
+const VK_MAGIC: &[u8; 8] = b"ZKMLVK03";
 
 /// Alignment of the raw region.
 ///
-/// Chosen to cover the field types in use (`ark_bn254::Fr` needs 8); `MappedVec::new` checks the
+/// Chosen to cover the field types in use (`crate::curve::F` needs 8); `MappedVec::new` checks the
 /// actual requirement, so a type needing more produces an error rather than a misaligned view.
 const RAW_ALIGN: usize = 32;
 
@@ -500,7 +500,7 @@ mod tests {
     use dp_crypto::arkyper::transcript::blake3::Blake3Transcript;
     use tenstore::GenStore;
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
     type T = Blake3Transcript;
 
     fn dense_model() -> (Model<f32>, Tensor<f32>) {
@@ -579,6 +579,10 @@ mod tests {
     /// records which transcript it came from.
     #[test]
     fn proves_with_a_ceremony_srs() {
+        // The ceremony loader still reads BN254 snarkjs transcripts only.
+        type F = ark_bn254::Fr;
+        type Pcs = dp_crypto::arkyper::HyperKZG<ark_bn254::Bn254>;
+
         let dir = tempfile::tempdir().unwrap();
         let ptau = dir.path().join("ceremony.ptau");
         crate::srs::ceremony_tests::write_ptau(&ptau, F::from(987654321u64), 16, None);
@@ -705,7 +709,7 @@ mod tests {
     fn setup_id() -> SetupId {
         SetupId {
             zkml_version: "v2.0.1-1-gabc123".to_string(),
-            pcs: "HyperKZG<Bn254>".to_string(),
+            pcs: "HyperKZG<Bls12_381>".to_string(),
             model: ModelId::hashed("gpt2.Q8_0.gguf", [1; 32]),
             input_shapes: vec![vec![1usize].into()],
             capacity: Some(64),

@@ -1153,7 +1153,7 @@ pub mod safe_tests {
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
         let trace = driver.run_elements(input_tensor, &mut GenStore::default())?;
         let (prover_ctx, _verifier_ctx) = driver
-            .context::<ark_bn254::Fr, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .context::<crate::curve::F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
             .with_max_context(max_context);
         let num_provers = Some(6);
         let chunking_strategy = LLMChunkingStrategy::from((&trace, &prover_ctx.model_ctx));

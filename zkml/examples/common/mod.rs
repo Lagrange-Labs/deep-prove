@@ -1,8 +1,7 @@
 use crate::Tensor;
 use anyhow::ensure;
-use ark_bn254::Bn254;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use dp_crypto::arkyper::{HyperKZG, transcript::blake3::Blake3Transcript};
+use dp_crypto::arkyper::transcript::blake3::Blake3Transcript;
 use std::collections::HashMap;
 use tenstore::GenStore;
 use zkml::{
@@ -19,9 +18,9 @@ use zkml::{
     },
 };
 
-pub type F = ark_bn254::Fr;
+pub type F = zkml::curve::F;
 // the hasher type is chosen depending on the feature flag inside the mpcs crate
-pub type Pcs = HyperKZG<Bn254>;
+pub type Pcs = zkml::curve::Pcs;
 
 pub type T = Blake3Transcript;
 

@@ -34,7 +34,6 @@ alloy = { version = "1.0.22", default-features = false, features = [
 ] }
 alloy-signer = "1.0.25"
 anyhow.workspace = true
-ark-bn254.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-marketplacemetering = { workspace = true, optional = true }
 axum = { workspace = true, features = ["http1", "json"] }

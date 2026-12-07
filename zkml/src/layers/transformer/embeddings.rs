@@ -655,7 +655,7 @@ mod tests {
 
     use super::*;
 
-    type F = ark_bn254::Fr;
+    type F = crate::curve::F;
 
     fn generate_unique_random_indices(seq_len: usize, vocab_size: usize) -> Vec<usize> {
         let mut ctr = 0;
