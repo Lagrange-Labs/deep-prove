@@ -33,7 +33,12 @@ For every layer in the graph we run a specialised protocol:
 
 Per-layer claims chain back-to-front in a GKR-style composition, producing a single end-to-end proof.
 
-The polynomial commitment scheme used in the public binaries is **HyperKZG**, built on top of [arkworks](https://arkworks.rs/), over **BLS12-381**, on the CPU or with `--features cuda` on the GPU. The whole proof runs over the curve's scalar field, so the curve is named in one place, `zkml/src/curve.rs`. BLS12-381 replaced BN254, which the improved number-field-sieve attacks bring down to about 100 bits of security: parameters, verifying keys and proofs made before the switch are refused and must be regenerated.
+The polynomial commitment scheme used in the public binaries is **HyperKZG**, built on top of [arkworks](https://arkworks.rs/), on the CPU or with `--features cuda` on the GPU. The whole proof runs over the scalar field of a pairing-friendly curve, chosen at runtime with `--curve`:
+
+- `bn254` (the default): the faster of the two, but the improved number-field-sieve attacks bring it down to about 100 bits of security;
+- `bls12-381`: about 120–128 bits of security, for roughly 7% more proving time and a slightly larger verifying key.
+
+Parameter files (`.pk`, `.vk`) and one-shot proof files record their curve: commands that read them take the curve from the file, refuse a different one asked for with `--curve`, and `verify` needs no flag at all. Proofs fetched from a gateway don't record it, but decode under one curve only, which `verify` detects. In gateway mode, a worker's `--curve` must match the curve the gateway's contexts were generated for.
 
 ## Documentation
 
@@ -185,26 +190,38 @@ of making the parameters insecure: anyone holding that file can forge proofs.
 
 That still means a verifier has to trust whoever generated the parameters, since they could have
 kept the trapdoor. To remove that trust, load the SRS from a public powers-of-tau ceremony, whose
-trapdoor nobody knows as long as one participant was honest:
+trapdoor nobody knows as long as one participant was honest. The ceremony has to be for the curve
+in use, and each curve's ceremonies publish their own format:
 
 ```bash
+# BN254 (the default): a snarkjs `.ptau` file and its BLAKE2b-512 digest
 cargo run --release --bin bench-llm -- \
   --model gpt2 --hf openai-community/gpt2 --sequence 64 \
+  --srs-ceremony ppot_0080_20.ptau --srs-ceremony-digest <128 hex characters> \
+  --save-params setup
+
+# BLS12-381: a Zcash `powersoftau` challenge and its SHA-256 digest
+cargo run --release --bin bench-llm -- \
+  --model gpt2 --hf openai-community/gpt2 --sequence 64 --curve bls12-381 \
   --srs-ceremony zcash_powersoftau_challenge \
   --srs-ceremony-digest 5e0b8e2d6e421e114f7fb9cf87191c96cffe028d6a2ee23779e9accaa81eb04f \
   --save-params setup
 ```
 
-The file is a BLS12-381 transcript in the uncompressed "challenge" format of the Zcash
-`powersoftau` tool. It must hold at least `2^v + 1` G1 powers, where `v` is the largest number of
-variables of a committed polynomial chunk: polynomials are committed in chunks of `2^20`
-coefficients, so `v = 20` for GPT-2, and the error message names the requirement if the file is
-too small. Pass the SHA-256 digest of the file (`sha256sum` prints it): without it the file is
-still checked to be a consistent set of powers, but not tied to the public ceremony. The
-transcript name and digest are recorded in the parameters, and `verify` reports them. The worker's
-`setup` and `one-shot` take the same flags.
+The file must hold at least `2^v + 1` G1 powers, where `v` is the largest number of variables of a
+committed polynomial chunk: polynomials are committed in chunks of `2^20` coefficients, so `v = 20`
+for GPT-2, and the error message names the requirement if the file is too small. Pass the digest
+published for the file: without it the file is still checked to be a consistent set of powers, but
+not tied to the public ceremony. The transcript name and digest are recorded in the parameters, and
+`verify` reports them. The worker's `setup` and `one-shot` take the same flags.
 
-Two ceremonies publish files in this format:
+**BN254.** A snarkjs `.ptau` transcript, such as the Perpetual Powers of Tau files
+(`ppot_0080_<k>.ptau`, published by PSE; GPT-2 needs `k = 20`), identified by the BLAKE2b-512
+digest the ceremony publishes (`b2sum` prints it).
+
+**BLS12-381.** A transcript in the uncompressed "challenge" format of the Zcash `powersoftau` tool,
+identified by its SHA-256 digest (`sha256sum` prints it). Two ceremonies publish files in this
+format:
 
 - **Zcash's Powers of Tau** (2018, 87 participants and a random beacon, `2^21` powers: enough for
   chunks of up to 21 variables). Its transcript is the concatenation of every round's uncompressed

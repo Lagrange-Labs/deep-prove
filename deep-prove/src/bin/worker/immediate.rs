@@ -23,6 +23,7 @@ use tenstore::GenStore;
 use tracing::info;
 use zkml::{
     Element, Number, ProverContext,
+    curve::{CurveKind, ProvingCurve},
     inputs::Input,
     model::llm::{Driver, LLMProof, LLMVerifierContext, WithMaxContext},
     params::ModelId,
@@ -47,12 +48,13 @@ use zkml::{
 use crate::{LlmModelFormat, ModelFormat, RunMode};
 use deep_prove::middleware::llm::LlmOneShotOutput;
 
-type F = zkml::curve::F;
-type Pcs = zkml::curve::Pcs;
-
 /// Run the prover once, directly feeding it the required inputs. The proofs are
 /// written to a file.
-pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
+pub async fn run(
+    args: RunMode,
+    tenstore: GenStore,
+    curve: Option<CurveKind>,
+) -> anyhow::Result<()> {
     let RunMode::OneShot {
         model,
         model_format,
@@ -71,15 +73,28 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
     };
 
     let _telemetry_guard = telemetry::setup_logging("deep-prove-worker", false);
+    // Reused parameters fix the curve; otherwise it is the one asked for, or the default.
+    let curve = match &params {
+        Some(base) => {
+            let pk_path = suffixed(base, "pk");
+            CurveKind::resolve(
+                curve,
+                zkml::params::read_curve(&pk_path)?,
+                &pk_path.display().to_string(),
+            )?
+        }
+        None => curve.unwrap_or_default(),
+    };
+    info!("Proving over {curve}");
     let fresh = FreshSetup {
         quantization_seed,
-        srs: srs.source()?,
+        srs: srs.source(curve)?,
     };
 
-    match model_format {
-        ModelFormat::Onnx => run_one_shot_onnx(model, inputs, tenstore).await,
+    zkml::with_curve!(curve, C => match model_format {
+        ModelFormat::Onnx => run_one_shot_onnx::<C>(model, inputs, tenstore).await,
         ModelFormat::Gguf => {
-            run_one_shot_llm(
+            run_one_shot_llm::<C>(
                 LlmModel::Gguf { model_path: model },
                 prompt,
                 max_new_tokens,
@@ -91,7 +106,7 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
             .await
         }
         ModelFormat::Safetensors => {
-            run_one_shot_llm(
+            run_one_shot_llm::<C>(
                 LlmModel::Safetensors {
                     model_path: model,
                     tokenizer_path: tokenizer,
@@ -106,11 +121,11 @@ pub async fn run(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
             )
             .await
         }
-    }
+    })
 }
 
 /// Generate proving parameters for a model and write both halves to disk, proving nothing.
-pub async fn setup(args: RunMode) -> anyhow::Result<()> {
+pub async fn setup(args: RunMode, curve: Option<CurveKind>) -> anyhow::Result<()> {
     let RunMode::Setup {
         model,
         model_format,
@@ -131,7 +146,8 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
 
     // Recorded in the parameters whether given or drawn, so a run reusing them can adopt it.
     let quantization_seed = zkml::params::quantization_seed_or_random(quantization_seed);
-    let srs = srs.source()?;
+    let curve = curve.unwrap_or_default();
+    let srs = srs.source(curve)?;
 
     // `--out` is a basename, so what needs to exist is the directory holding it. Created now
     // rather than at the end: an unusable path should fail before a context is generated, not
@@ -160,20 +176,9 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
         false,
         quantization_seed,
     )?;
-    info!("Generating proving parameters for a context of {max_context} tokens");
-    let (mut prover_ctx, mut verifier_ctx) = artifacts
-        .driver
-        .context::<F, Pcs>(&srs)
-        .context("generating contexts for LLM")?;
-
+    info!("Generating proving parameters over {curve} for a context of {max_context} tokens");
     let model_id = model.id()?;
-    prover_ctx.setup.model = model_id.clone();
-    verifier_ctx.setup_mut().model = model_id;
-
-    zkml::params::save_prover_context(&pk_path, &prover_ctx)
-        .with_context(|| format!("writing {}", pk_path.display()))?;
-    zkml::params::save_verifier_context(&vk_path, &verifier_ctx)
-        .with_context(|| format!("writing {}", vk_path.display()))?;
+    zkml::with_curve!(curve, C => write_params::<C>(&artifacts.driver, &srs, model_id, &pk_path, &vk_path))?;
 
     info!(
         "Wrote proving key to {} and verifying key to {}",
@@ -181,6 +186,27 @@ pub async fn setup(args: RunMode) -> anyhow::Result<()> {
         vk_path.display()
     );
     Ok(())
+}
+
+/// Generate the parameters of `driver`'s model over the curve `C`, and write both halves.
+fn write_params<C: ProvingCurve>(
+    driver: &Driver<Element>,
+    srs: &SrsSource,
+    model_id: ModelId,
+    pk_path: &Path,
+    vk_path: &Path,
+) -> anyhow::Result<()> {
+    let (mut prover_ctx, mut verifier_ctx) = driver
+        .context::<C::F, C::Pcs>(srs)
+        .context("generating contexts for LLM")?;
+
+    prover_ctx.setup.model = model_id.clone();
+    verifier_ctx.setup_mut().model = model_id;
+
+    zkml::params::save_prover_context(pk_path, &prover_ctx)
+        .with_context(|| format!("writing {}", pk_path.display()))?;
+    zkml::params::save_verifier_context(vk_path, C::KIND, &verifier_ctx)
+        .with_context(|| format!("writing {}", vk_path.display()))
 }
 
 /// How to generate parameters when a run is not reusing saved ones.
@@ -213,7 +239,7 @@ fn suffixed(base: &Path, ext: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-async fn run_one_shot_onnx(
+async fn run_one_shot_onnx<C: ProvingCurve>(
     model: PathBuf,
     inputs: Option<PathBuf>,
     tenstore: GenStore,
@@ -240,7 +266,8 @@ async fn run_one_shot_onnx(
         scaling_input_hash,
     };
     let store = MemStore::default();
-    let proofs = crate::run_model_v1(request, store, tenstore, "one-shot-onnx".to_string()).await?;
+    let proofs =
+        crate::run_model_v1::<_, C>(request, store, tenstore, "one-shot-onnx".to_string()).await?;
 
     // create a file to write the proofs to
     let file = tempfile::Builder::new()
@@ -276,7 +303,7 @@ enum Capacity {
     FitRun { max_new_tokens: usize },
 }
 
-async fn run_one_shot_llm(
+async fn run_one_shot_llm<C: ProvingCurve>(
     model: LlmModel,
     prompt: Option<String>,
     max_new_tokens: usize,
@@ -334,32 +361,35 @@ async fn run_one_shot_llm(
     let window = user_tokens.len() + max_new_tokens;
     let model_id = model.id()?;
 
-    let (prover_ctx, verifier_ctx): (ProverContext<F, Pcs>, Option<LLMVerifierContext<F, Pcs>>) =
-        match &params {
-            Some(base) => {
-                // Taken before the window is narrowed below: the driver reports the capacity it
-                // was built at through its own context window, which that call overwrites.
-                let run_setup = driver.setup_id::<Pcs>().with_model(model_id.clone());
-                let pk_path = suffixed(base, "pk");
-                let prover_ctx = zkml::params::load_prover_context(&pk_path)
-                    .with_context(|| format!("loading {}", pk_path.display()))?;
-                prover_ctx
-                    .setup
-                    .check_compatible(&run_setup)
-                    .with_context(|| pk_path.display().to_string())?;
-                prover_ctx.setup.check_window(window)?;
-                (prover_ctx, None)
-            }
-            None => {
-                let (mut prover_ctx, mut verifier_ctx) = driver
-                    .context::<F, Pcs>(&fresh.srs)
-                    .context("generating contexts for LLM")?
-                    .with_max_context(window);
-                prover_ctx.setup.model = model_id.clone();
-                verifier_ctx.setup_mut().model = model_id;
-                (prover_ctx, Some(verifier_ctx))
-            }
-        };
+    #[allow(clippy::type_complexity)]
+    let (prover_ctx, verifier_ctx): (
+        ProverContext<C::F, C::Pcs>,
+        Option<LLMVerifierContext<C::F, C::Pcs>>,
+    ) = match &params {
+        Some(base) => {
+            // Taken before the window is narrowed below: the driver reports the capacity it
+            // was built at through its own context window, which that call overwrites.
+            let run_setup = driver.setup_id::<C::Pcs>().with_model(model_id.clone());
+            let pk_path = suffixed(base, "pk");
+            let prover_ctx = zkml::params::load_prover_context(&pk_path)
+                .with_context(|| format!("loading {}", pk_path.display()))?;
+            prover_ctx
+                .setup
+                .check_compatible(&run_setup)
+                .with_context(|| pk_path.display().to_string())?;
+            prover_ctx.setup.check_window(window)?;
+            (prover_ctx, None)
+        }
+        None => {
+            let (mut prover_ctx, mut verifier_ctx) = driver
+                .context::<C::F, C::Pcs>(&fresh.srs)
+                .context("generating contexts for LLM")?
+                .with_max_context(window);
+            prover_ctx.setup.model = model_id.clone();
+            verifier_ctx.setup_mut().model = model_id;
+            (prover_ctx, Some(verifier_ctx))
+        }
+    };
 
     driver.with_max_context(window);
     let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
@@ -381,7 +411,7 @@ async fn run_one_shot_llm(
     let llm_response = tokenizer.detokenize(&final_tokens);
 
     let carries_key = verifier_ctx.is_some();
-    let output = LlmOneShotOutput {
+    let output = LlmOneShotOutput::<C> {
         model_name,
         prompt,
         tokens: user_tokens,

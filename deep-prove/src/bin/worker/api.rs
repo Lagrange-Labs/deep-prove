@@ -32,7 +32,10 @@ struct AppState {
 
 /// Expose a long-lived local HTTP API, executing submitted proofs and returning
 /// ready proofs on request.
-pub async fn serve(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
+pub async fn serve<C: zkml::curve::ProvingCurve>(
+    args: RunMode,
+    tenstore: GenStore,
+) -> anyhow::Result<()> {
     let RunMode::LocalApi {
         port,
         json,
@@ -86,7 +89,7 @@ pub async fn serve(args: RunMode, tenstore: GenStore) -> anyhow::Result<()> {
                     let now = std::time::Instant::now();
                     info!("processing proof...");
                     let job_tenstore = tenstore.start_new_run();
-                    let result = crate::run_model_v1(
+                    let result = crate::run_model_v1::<_, C>(
                         proof_request,
                         store.clone(),
                         job_tenstore.clone(),

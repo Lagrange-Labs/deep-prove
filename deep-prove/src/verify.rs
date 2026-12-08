@@ -13,12 +13,13 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use tracing::{info, warn};
 use zkml::{
+    curve::{CurveKind, ProvingCurve},
     model::llm::{LLMVerifierContext, WithMaxContext},
     srs::SrsKind,
 };
 
 use crate::middleware::{
-    llm::{F, LlmOneShotOutput, Pcs},
+    llm::{LlmOneShotOutput, proof_curve},
     v1::{LlmOutput, Output},
 };
 
@@ -85,29 +86,33 @@ pub fn proof_file(path: &Path, options: &VerifyOptions) -> Result<()> {
             let bytes = BASE64_STANDARD
                 .decode(&bytes)
                 .context("decoding base64-encoded proof")?;
-            if let Ok(output) = postcard::from_bytes::<Output>(&bytes) {
-                info!("verifying ONNX proof (postcard)",);
-                output.proof.verify()
-            } else if let Ok(outputs) = postcard::from_bytes::<Vec<LlmOutput>>(&bytes) {
-                info!(
-                    "verifying LLM proof (postcard) with {} outputs",
-                    outputs.len()
-                );
-                outputs.into_iter().try_fold((), |_, o| o.proof.verify())
-            } else {
-                bail!("failed to deserialize proof as either ONNX or LLM format")
+            // A gateway proof does not record its curve, but decodes under one curve only: its
+            // commitments are curve points, whose encodings differ in size between the curves.
+            let mut verified = None;
+            for curve in [CurveKind::Bn254, CurveKind::Bls12_381] {
+                verified = zkml::with_curve!(curve, C => postcard_proof::<C>(&bytes));
+                if verified.is_some() {
+                    break;
+                }
             }
+            verified
+                .context("failed to deserialize proof as either ONNX or LLM format, on any curve")?
         }
         ProofFormat::Bincode => {
-            let llm = LlmOneShotOutput::decode(&bytes)
-                .with_context(|| format!("reading `{}`", path.display()))?;
+            let curve =
+                proof_curve(&bytes).with_context(|| format!("reading `{}`", path.display()))?;
+            info!("the proof is over {curve}");
+            zkml::with_curve!(curve, C => {
+                let llm = LlmOneShotOutput::<C>::decode(&bytes)
+                    .with_context(|| format!("reading `{}`", path.display()))?;
 
-            info!(
-                "verifying LLM proof for model {} with prompt {:?}",
-                llm.model_name, llm.prompt
-            );
+                info!(
+                    "verifying LLM proof for model {} with prompt {:?}",
+                    llm.model_name, llm.prompt
+                );
 
-            llm_proof(llm, options)
+                llm_proof(llm, options)
+            })
         }
     };
 
@@ -117,8 +122,25 @@ pub fn proof_file(path: &Path, options: &VerifyOptions) -> Result<()> {
     result
 }
 
+/// Verify a gateway proof if it decodes as one over the curve `C`; `None` if it does not.
+fn postcard_proof<C: ProvingCurve>(bytes: &[u8]) -> Option<Result<()>> {
+    if let Ok(output) = postcard::from_bytes::<Output<C>>(bytes) {
+        info!("verifying ONNX proof (postcard) over {}", C::KIND);
+        Some(output.proof.verify())
+    } else if let Ok(outputs) = postcard::from_bytes::<Vec<LlmOutput<C>>>(bytes) {
+        info!(
+            "verifying LLM proof (postcard) over {} with {} outputs",
+            C::KIND,
+            outputs.len()
+        );
+        Some(outputs.into_iter().try_fold((), |_, o| o.proof.verify()))
+    } else {
+        None
+    }
+}
+
 /// Verify an LLM one-shot proof against either the key it carries or one named by the options.
-fn llm_proof(llm: LlmOneShotOutput, options: &VerifyOptions) -> Result<()> {
+fn llm_proof<C: ProvingCurve>(llm: LlmOneShotOutput<C>, options: &VerifyOptions) -> Result<()> {
     let LlmOneShotOutput {
         proof,
         tokens,
@@ -129,7 +151,7 @@ fn llm_proof(llm: LlmOneShotOutput, options: &VerifyOptions) -> Result<()> {
         ..
     } = llm;
 
-    let mut verifier: LLMVerifierContext<F, Pcs> = match (&options.vk, verifier) {
+    let mut verifier: LLMVerifierContext<C::F, C::Pcs> = match (&options.vk, verifier) {
         (Some(path), embedded) => {
             if embedded.is_some() {
                 warn!(
@@ -137,8 +159,9 @@ fn llm_proof(llm: LlmOneShotOutput, options: &VerifyOptions) -> Result<()> {
                     path.display()
                 );
             }
-            let loaded: LLMVerifierContext<F, Pcs> = zkml::params::load_verifier_context(path)
-                .with_context(|| format!("loading `{}`", path.display()))?;
+            let loaded: LLMVerifierContext<C::F, C::Pcs> =
+                zkml::params::load_verifier_context(path, C::KIND)
+                    .with_context(|| format!("loading `{}`", path.display()))?;
             // The proof records the setup it was produced under, so a key belonging to another
             // one is named as such here rather than surfacing as a failed sumcheck.
             ensure!(

@@ -7,6 +7,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zkml::{
     ProverContext,
+    curve::{CurveKind, ProvingCurve},
     measure::{self, Measure},
     model::{
         exec_graph::InferenceEngine,
@@ -26,12 +27,13 @@ use zkml::{
     srs::SrsArgs,
 };
 
-type F = zkml::curve::F;
-// the hasher type is chosen depending on the feature flag inside the mpcs crate
+/// The field of the curve `C`.
+type F<C> = <C as ProvingCurve>::F;
+// The commitment scheme runs on the GPU when the `cuda` feature is enabled.
 #[cfg(not(feature = "cuda"))]
-type Pcs = zkml::curve::Pcs;
+type Pcs<C> = <C as ProvingCurve>::Pcs;
 #[cfg(feature = "cuda")]
-type Pcs = zkml::curve::GpuPcs;
+type Pcs<C> = <C as ProvingCurve>::GpuPcs;
 
 #[derive(Clone, Debug, ValueEnum)]
 #[clap(rename_all = "lower")]
@@ -130,6 +132,10 @@ struct LLMArgs {
     #[command(flatten)]
     srs: SrsArgs,
 
+    /// The curve to prove over. With `--load-params`, defaults to the parameters' curve.
+    #[arg(long, value_enum)]
+    curve: Option<CurveKind>,
+
     /// Basename of the prover and verifier context files to save.
     /// e.g. "--save_params setup" will save the prover and verifier context to "setup.pk" and "setup.vk" in the current directory.
     #[arg(long)]
@@ -147,6 +153,7 @@ struct LLMArgs {
 }
 
 const HEADER_MODEL: &str = "model_name";
+const HEADER_CURVE: &str = "curve";
 const HEADER_MODEL_QUANT: &str = "quantization_time";
 const HEADER_CONTEXT_GENERATION: &str = "context_generation_time";
 const HEADER_MAX_CONTEXT: &str = "max_context";
@@ -205,6 +212,26 @@ fn main() -> anyhow::Result<()> {
             .join(", ")
     );
 
+    // Reused parameters fix the curve; otherwise it is the one asked for, or the default.
+    let curve = match args.load_params {
+        Some(ref params) => CurveKind::resolve(
+            args.curve,
+            zkml::params::read_curve(format!("{params}.pk"))?,
+            &format!("{params}.pk"),
+        )?,
+        None => args.curve.unwrap_or_default(),
+    };
+    info!("Proving over {curve}");
+
+    zkml::with_curve!(curve, C => run::<C>(&args, num_threads, max_context, sequence))
+}
+
+fn run<C: ProvingCurve>(
+    args: &LLMArgs,
+    num_threads: usize,
+    max_context: usize,
+    sequence: Vec<(usize, usize)>,
+) -> anyhow::Result<()> {
     // Reusing parameters means re-deriving the quantized model they commit to, so the seed comes
     // from them. Read from the header alone: the rest of the file runs to gigabytes.
     let quantization_seed = match args.load_params {
@@ -215,12 +242,13 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_default(),
         None => zkml::params::quantization_seed_or_random(args.quantization_seed),
     };
-    let srs = args.srs.source()?;
+    let srs = args.srs.source(C::KIND)?;
 
-    let (driver, tokeniser) = parse_model(&args, max_context)?;
+    let (driver, tokeniser) = parse_model(args, max_context)?;
 
     let mut premeasure = Measure::new()
         .with(HEADER_MODEL, &args.model.to_string())
+        .with(HEADER_CURVE, &C::KIND.to_string())
         .with(HEADER_NUM_THREADS, &num_threads.to_string());
     if args.measure_layerwise {
         premeasure = premeasure.enable_layerwise_measures();
@@ -252,16 +280,16 @@ fn main() -> anyhow::Result<()> {
             .or_else(|| args.hf.clone())
             .unwrap_or_else(|| args.model.to_string()),
     );
-    let run_setup = driver.setup_id::<Pcs>().with_model(model_id.clone());
+    let run_setup = driver.setup_id::<Pcs<C>>().with_model(model_id.clone());
 
     let (prover_ctx, mut verifier_ctx) = if let Some(ref params) = args.load_params {
         info!("Loading proving contexts from {params}.pk and {params}.vk...");
         // Mapped rather than decoded: the committed polynomials dominate the file, and reading it
         // into a `Vec<u8>` before decoding would allocate them twice over.
-        let prover_ctx: ProverContext<F, Pcs> =
+        let prover_ctx: ProverContext<F<C>, Pcs<C>> =
             zkml::params::load_prover_context(format!("{params}.pk"))?;
-        let verifier_ctx: LLMVerifierContext<F, Pcs> =
-            zkml::params::load_verifier_context(format!("{params}.vk"))?;
+        let verifier_ctx: LLMVerifierContext<F<C>, Pcs<C>> =
+            zkml::params::load_verifier_context(format!("{params}.vk"), C::KIND)?;
         // Before proving, not after: a mismatch here otherwise surfaces minutes later as a
         // missing lookup table or a failed sumcheck, neither of which names the cause.
         prover_ctx
@@ -279,10 +307,9 @@ fn main() -> anyhow::Result<()> {
         (prover_ctx, verifier_ctx)
     } else {
         info!("Generating proving contexts...");
-        let (mut prover_ctx, mut verifier_ctx): (
-            ProverContext<F, Pcs>,
-            LLMVerifierContext<F, Pcs>,
-        ) = premeasure.r(HEADER_CONTEXT_GENERATION, || driver.context(&srs))?;
+        let (mut prover_ctx, mut verifier_ctx) = premeasure.r(HEADER_CONTEXT_GENERATION, || {
+            driver.context::<F<C>, Pcs<C>>(&srs)
+        })?;
         // Both halves, so the `.pk` and the `.vk` beside it agree on which model they are for.
         prover_ctx.setup.model = model_id.clone();
         verifier_ctx.setup_mut().model = model_id;
@@ -295,7 +322,7 @@ fn main() -> anyhow::Result<()> {
         }
         info!("Saving proving contexts to {save_params}.pk and {save_params}.vk...");
         zkml::params::save_prover_context(format!("{save_params}.pk"), &prover_ctx)?;
-        zkml::params::save_verifier_context(format!("{save_params}.vk"), &verifier_ctx)?;
+        zkml::params::save_verifier_context(format!("{save_params}.vk"), C::KIND, &verifier_ctx)?;
     }
 
     for (user_prompt, max_ctx) in sequence {
@@ -348,7 +375,7 @@ fn main() -> anyhow::Result<()> {
         }
         let (proof, io) = if args.distributed {
             info!("Running distributed proving locally...");
-            distributed::run_distributed(trace, &driver, &prover_ctx, chunks.unwrap())?
+            distributed::run_distributed::<C>(trace, &driver, &prover_ctx, chunks.unwrap())?
         } else {
             let peak_rss = peak_rss_bytes();
             info!("Running proving locally...");
@@ -484,24 +511,26 @@ mod distributed {
     pub type T = Blake3Transcript;
 
     // Type of nodes of the graph to execute
-    pub type Node<'a, 'b> = ProverGraphNode<'a, 'b, F, T, Pcs>;
+    pub type Node<'a, 'b, C> = ProverGraphNode<'a, 'b, F<C>, T, Pcs<C>>;
 
     // Type of execution graph to be partitioned and executed in the workers
-    pub type Graph<'a, 'b> = ExecGraph<Node<'a, 'b>, Color>;
+    pub type Graph<'a, 'b, C> = ExecGraph<Node<'a, 'b, C>, Color>;
 
     // Color is used to create the partitions, assign different nodes to different workers.
     // It can be usize or any other type such as IP address etc.
     pub type Color = usize;
 
     /// What a partition scheduler outputs
-    pub type PartitionOutput<'a, 'b> = zkml::graph::partition::PartitionOutput<Node<'a, 'b>, Color>;
+    pub type PartitionOutput<'a, 'b, C> =
+        zkml::graph::partition::PartitionOutput<Node<'a, 'b, C>, Color>;
 
     const CHUNK_OUTPUT_SIZE: &str = "chunk_output_size";
     const CHUNK_INPUT_SIZE: &str = "chunk_input_size";
 
-    fn run_next_partition<'a, 'b, E: Executor<Node<'a, 'b>, Color>>(
-        schedulers: &mut HashMap<Color, PartitionScheduler<Node<'a, 'b>, Color, E>>,
-    ) -> anyhow::Result<Option<PartitionOutput<'a, 'b>>> {
+    #[allow(clippy::type_complexity)]
+    fn run_next_partition<'a, 'b, C: ProvingCurve, E: Executor<Node<'a, 'b, C>, Color>>(
+        schedulers: &mut HashMap<Color, PartitionScheduler<Node<'a, 'b, C>, Color, E>>,
+    ) -> anyhow::Result<Option<PartitionOutput<'a, 'b, C>>> {
         let mut to_be_sent_outputs = Vec::new();
         let mut final_output = None;
         let mut done_schedulers = Vec::new();
@@ -558,15 +587,15 @@ mod distributed {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(super) fn run_distributed(
+    pub(super) fn run_distributed<C: ProvingCurve>(
         full_trace: Trace<Element>,
         driver: &Driver<Element>,
-        prover_ctx: &ProverContext<F, Pcs>,
+        prover_ctx: &ProverContext<F<C>, Pcs<C>>,
         chunks: Vec<ModelChunk>,
-    ) -> anyhow::Result<(Proof<F, Pcs>, IO<F>)> {
+    ) -> anyhow::Result<(Proof<F<C>, Pcs<C>>, IO<F<C>>)> {
         let io = full_trace.to_verifier_io()?;
 
-        let graph: Graph = Prover::build_execution_graph(chunks)?;
+        let graph: Graph<C> = Prover::build_execution_graph(chunks)?;
 
         let inputs = Prover::graph_inputs(full_trace, &graph)?;
 
@@ -598,7 +627,7 @@ mod distributed {
         let mut final_outputs = Vec::new();
         let peak_rss = peak_rss_bytes();
         while !schedulers.is_empty() {
-            if let Some(final_output) = run_next_partition(&mut schedulers)? {
+            if let Some(final_output) = run_next_partition::<C, _>(&mut schedulers)? {
                 final_outputs.push(final_output.output)
             };
         }

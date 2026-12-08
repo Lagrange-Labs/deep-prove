@@ -1,11 +1,12 @@
 use super::ModelFetcher;
 use anyhow::{Context, anyhow, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use deep_prove::middleware::{self, llm, v1, v2};
+use deep_prove::middleware::{llm, v1, v2};
 use std::{collections::HashMap, sync::Arc};
 use tenstore::GenStore;
 use tracing::{Instrument, info, info_span, warn};
 use zkml::{
+    curve::ProvingCurve,
     graph::{
         executor::SequentialExecutor,
         partition::{Partition, PartitionScheduler},
@@ -20,10 +21,12 @@ use zkml::{
     parser::llm::Token,
 };
 
-type F = middleware::v2::F;
-type Pcs = middleware::v2::Pcs;
-type T = middleware::v2::T;
-type ChunkPartition<'a, 'b> = Partition<ExecGraphNode<'a, 'b, F, T, Pcs>, usize>;
+type F<C> = <C as ProvingCurve>::F;
+type Pcs<C> = <C as ProvingCurve>::Pcs;
+type T = v2::T;
+type ChunkPartition<'a, 'b, C> = Partition<ExecGraphNode<'a, 'b, F<C>, T, Pcs<C>>, usize>;
+/// What a partition outputs, over the curve `C`.
+type PartitionOutput<C> = SerializablePartitionOutput<F<C>, Pcs<C>>;
 
 /// Execute a chunk job using chunk-based proving with GW mediated coordination.
 ///
@@ -37,7 +40,10 @@ type ChunkPartition<'a, 'b> = Partition<ExecGraphNode<'a, 'b, F, T, Pcs>, usize>
     skip_all,
     fields(plan_id = %chunk.plan_id, chunk_id = chunk.chunk_id, is_source = chunk.is_source)
 )]
-fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::Result<Vec<u8>> {
+fn run_chunk_partition<C: ProvingCurve>(
+    chunk: v2::ChunkPayload,
+    tenstore: GenStore,
+) -> anyhow::Result<Vec<u8>> {
     let ctx_bytes = chunk.ctx.as_bytes();
 
     info!(
@@ -49,7 +55,7 @@ fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::R
         chunk.partition.len(),
     );
 
-    let ctx: SerializableGraphCtx<F, Pcs> = {
+    let ctx: SerializableGraphCtx<F<C>, Pcs<C>> = {
         let _guard = info_span!("deserialize_ctx", bytes = ctx_bytes.len()).entered();
         rmp_serde::from_slice(ctx_bytes).context("failed to deserialize SerializableGraphCtx")?
     };
@@ -75,7 +81,7 @@ fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::R
         );
     }
 
-    let mut partitions: Vec<ChunkPartition> = {
+    let mut partitions: Vec<ChunkPartition<C>> = {
         let _guard = info_span!("deserialize_partitions").entered();
         rmp_serde::from_slice(
             &BASE64_STANDARD
@@ -125,8 +131,8 @@ fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::R
                 )
             })?;
 
-            let all_outputs: Vec<SerializablePartitionOutput<F, Pcs>> =
-                postcard::from_bytes(&decoded_bytes).with_context(|| {
+            let all_outputs: Vec<PartitionOutput<C>> = postcard::from_bytes(&decoded_bytes)
+                .with_context(|| {
                     format!("failed to deserialize outputs from chunk {}", dep_chunk_id)
                 })?;
 
@@ -156,8 +162,8 @@ fn run_chunk_partition(chunk: v2::ChunkPayload, tenstore: GenStore) -> anyhow::R
     // Final outputs (to == None) represent completed computation (proof + IO)
     let (final_outputs, mut intermediate_outputs) = {
         let _guard = info_span!("execute_partitions").entered();
-        let mut final_outputs: Vec<ExecGraphIO<F, Pcs>> = Vec::new();
-        let mut intermediate_outputs: Vec<SerializablePartitionOutput<F, Pcs>> = Vec::new();
+        let mut final_outputs: Vec<ExecGraphIO<F<C>, Pcs<C>>> = Vec::new();
+        let mut intermediate_outputs: Vec<PartitionOutput<C>> = Vec::new();
         let mut partition_idx = 0u32;
 
         while !scheduler.is_done() {
@@ -231,7 +237,7 @@ async fn resolve_context(
     .await
 }
 
-pub(super) async fn process_job(
+pub(super) async fn process_job<C: ProvingCurve>(
     job: v2::GwToWorker,
     tenstore: GenStore,
     fetcher: &ModelFetcher,
@@ -261,22 +267,17 @@ pub(super) async fn process_job(
                     )
                     .entered();
 
-                    let mut chunk_outputs_map: HashMap<
-                        usize,
-                        Vec<SerializablePartitionOutput<F, Pcs>>,
-                    > = HashMap::new();
-                    let mut model_io: Option<zkml::IO<F>> = None;
+                    let mut chunk_outputs_map: HashMap<usize, Vec<PartitionOutput<C>>> =
+                        HashMap::new();
+                    let mut model_io: Option<zkml::IO<F<C>>> = None;
 
                     for (i, proof_b64) in agg_job.chunk_proofs.iter().enumerate() {
-                        let outputs: Vec<SerializablePartitionOutput<F, Pcs>> =
-                            postcard::from_bytes(
-                                &BASE64_STANDARD.decode(proof_b64).with_context(|| {
-                                    format!("failed to decode chunk proof {}", i)
-                                })?,
-                            )
-                            .with_context(|| {
-                                format!("failed to deserialize chunk {} outputs", i)
-                            })?;
+                        let outputs: Vec<PartitionOutput<C>> = postcard::from_bytes(
+                            &BASE64_STANDARD
+                                .decode(proof_b64)
+                                .with_context(|| format!("failed to decode chunk proof {}", i))?,
+                        )
+                        .with_context(|| format!("failed to deserialize chunk {} outputs", i))?;
 
                         for output in &outputs {
                             if let ExecGraphIO::ModelIO(io) = &output.output
@@ -369,16 +370,15 @@ pub(super) async fn process_job(
                 };
 
                 let result = tokio::task::spawn_blocking(move || {
-                    run_chunk_partition(chunk_payload, tenstore_for_agg)
+                    run_chunk_partition::<C>(chunk_payload, tenstore_for_agg)
                 })
                 .await
                 .context("aggregation partition task panicked")??;
 
                 let _guard = info_span!("serialize_aggregated_proof").entered();
 
-                let outputs: Vec<SerializablePartitionOutput<F, Pcs>> =
-                    postcard::from_bytes(&result)
-                        .context("failed to deserialize chunk 0 aggregation outputs")?;
+                let outputs: Vec<PartitionOutput<C>> = postcard::from_bytes(&result)
+                    .context("failed to deserialize chunk 0 aggregation outputs")?;
 
                 let proof = outputs
                     .into_iter()
@@ -400,14 +400,14 @@ pub(super) async fn process_job(
                         .map(|&t| Token::from(t as u64))
                         .collect();
 
-                    let verifier_ctx: LLMVerifierContext<F, Pcs> = rmp_serde::from_slice(
+                    let verifier_ctx: LLMVerifierContext<F<C>, Pcs<C>> = rmp_serde::from_slice(
                         &BASE64_STANDARD
                             .decode(&agg.serialized_verifier_ctx)
                             .context("failed to decode LLM verifier context")?,
                     )
                     .context("failed to deserialize LLM verifier context")?;
 
-                    let outputs = vec![v1::LlmOutput {
+                    let outputs = vec![v1::LlmOutput::<C> {
                         outputs: vec![],
                         proof: llm::LlmProvable {
                             proof,
@@ -419,14 +419,14 @@ pub(super) async fn process_job(
                     postcard::to_allocvec(&outputs)
                         .context("failed to serialize aggregated LLM proof")
                 } else {
-                    let verifier_ctx: VerifierContext<F, Pcs> = rmp_serde::from_slice(
+                    let verifier_ctx: VerifierContext<F<C>, Pcs<C>> = rmp_serde::from_slice(
                         &BASE64_STANDARD
                             .decode(&agg.serialized_verifier_ctx)
                             .context("failed to decode verifier context")?,
                     )
                     .context("failed to deserialize verifier context")?;
 
-                    let outputs = vec![v1::Output {
+                    let outputs = vec![v1::Output::<C> {
                         outputs: vec![],
                         proof: v2::Provable {
                             proof,
@@ -465,9 +465,11 @@ pub(super) async fn process_job(
                 // Set run_id from plan_id so all chunks share the same tensor store namespace
                 let tenstore_for_chunk = tenstore.with_run_id(&chunk.plan_id);
 
-                tokio::task::spawn_blocking(move || run_chunk_partition(chunk, tenstore_for_chunk))
-                    .await
-                    .context("chunk partition task panicked")?
+                tokio::task::spawn_blocking(move || {
+                    run_chunk_partition::<C>(chunk, tenstore_for_chunk)
+                })
+                .await
+                .context("chunk partition task panicked")?
             }
             .instrument(span)
             .await

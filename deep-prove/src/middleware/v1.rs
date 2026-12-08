@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 pub use zkml::inputs::Input;
-use zkml::{Element, Proof as ProofG, Tensor, quantization::ScalingStrategyKind};
+use zkml::{
+    Element, Proof as ProofG, Tensor, curve::ProvingCurve, quantization::ScalingStrategyKind,
+};
 
 use super::{llm::LlmProvable, v2::Provable};
 
-pub type F = super::v2::F;
 pub type T = super::v2::T;
-pub type Pcs = super::v2::Pcs;
 
-/// A type of the proof for the `v1` of the protocol
-pub type Proof = ProofG<F, Pcs>;
+/// A type of the proof for the `v1` of the protocol, over the curve `C`
+pub type Proof<C> = ProofG<<C as ProvingCurve>::F, <C as ProvingCurve>::Pcs>;
 
 /// The `v1` proving request
 #[derive(Serialize, Deserialize)]
@@ -33,22 +33,25 @@ pub struct DeepProveRequest {
 
 /// The `v1` proofs that have been computed by the worker
 #[derive(Serialize, Deserialize)]
-pub struct DeepProveResponse {
-    pub outputs: Vec<Output>,
+#[serde(bound = "")]
+pub struct DeepProveResponse<C: ProvingCurve> {
+    pub outputs: Vec<Output<C>>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Output {
+#[serde(bound = "")]
+pub struct Output<C: ProvingCurve> {
     /// Model run outputs
     pub outputs: Vec<Tensor<Element>>,
     /// Generated proof
-    pub proof: Provable,
+    pub proof: Provable<C>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct LlmOutput {
+#[serde(bound = "")]
+pub struct LlmOutput<C: ProvingCurve> {
     /// Model run outputs
     pub outputs: Vec<Tensor<Element>>,
     /// Generated LLM proof with verification context
-    pub proof: LlmProvable,
+    pub proof: LlmProvable<C>,
 }

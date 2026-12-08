@@ -12,6 +12,7 @@
 //!
 //! ```text
 //! magic        8 bytes, MAGIC
+//! curve        1 byte, the curve the parameters are for (`CurveKind::to_byte`)
 //! header_len   8 bytes, little-endian u64
 //! header       header_len bytes of bincode: setup identity, model context, commitment metadata,
 //!              lookup context -- the identity first, so it can be read on its own
@@ -20,8 +21,9 @@
 //! ```
 //!
 //! The raw region is only meaningful to a build whose `F` has the same representation as the one
-//! that wrote it, which is why [`MAGIC`] carries a version byte: a mismatch must be a clean
-//! error, never a misinterpretation. See [`crate::mapped::MappableElement`] for why reading
+//! that wrote it, which is why [`MAGIC`] carries a version byte and the curve is recorded next to
+//! it: a mismatch must be a clean error, never a misinterpretation. Verifier context files carry
+//! the same curve byte after their own magic ([`read_curve`] reads either). See [`crate::mapped::MappableElement`] for why reading
 //! unexpected bytes is wrong rather than unsound.
 //!
 //! # A loaded context is only valid for an identically quantized model
@@ -61,15 +63,39 @@ use serde::{Serialize, de::DeserializeOwned};
 use tracing::{info, warn};
 
 use crate::{
-    Shape, iop::context::ProverContext, lookup::context::LookupContext, mapped::MappableElement,
-    model::ModelCtx, poly_commit::context::CommitmentProverCtx, srs::SrsKind,
+    Shape, curve::CurveKind, iop::context::ProverContext, lookup::context::LookupContext,
+    mapped::MappableElement, model::ModelCtx, poly_commit::context::CommitmentProverCtx,
+    srs::SrsKind,
 };
 
 /// File magic, last byte being a format version.
-const MAGIC: &[u8; 8] = b"ZKMLPK04";
+const MAGIC: &[u8; 8] = b"ZKMLPK05";
 
 /// File magic for verifier contexts, last byte being a format version.
-const VK_MAGIC: &[u8; 8] = b"ZKMLVK03";
+const VK_MAGIC: &[u8; 8] = b"ZKMLVK04";
+
+/// Bytes before a parameter file's header: magic, curve, header length.
+const PREAMBLE: usize = MAGIC.len() + 1 + 8;
+
+/// Read which curve a parameter file (`.pk`) or verifier context file (`.vk`) is for, without
+/// decoding anything else, so a caller can pick the types to load it with.
+pub fn read_curve(path: impl AsRef<Path>) -> Result<CurveKind> {
+    use std::io::Read;
+    let path = path.as_ref();
+    let mut head = [0u8; 9];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .with_context(|| format!("reading the header of {}", path.display()))?;
+    ensure!(
+        &head[..8] == MAGIC || &head[..8] == VK_MAGIC,
+        "{} is not a parameter or verifier context file written by this format version \
+         (expected magic {} or {})",
+        path.display(),
+        std::str::from_utf8(MAGIC).unwrap_or("<binary>"),
+        std::str::from_utf8(VK_MAGIC).unwrap_or("<binary>"),
+    );
+    CurveKind::from_byte(head[8]).with_context(|| format!("reading {}", path.display()))
+}
 
 /// Alignment of the raw region.
 ///
@@ -311,6 +337,7 @@ where
 {
     let path = path.as_ref();
     let config = bincode::config::standard();
+    let curve = CurveKind::of_field_or_err::<F>()?;
 
     // Build the header first so its length is known before anything is written. The setup
     // identity leads so that `read_prover_setup_id` can decode it without the rest.
@@ -322,10 +349,11 @@ where
     let mut out =
         BufWriter::new(File::create(path).with_context(|| format!("creating {}", path.display()))?);
     out.write_all(MAGIC)?;
+    out.write_all(&[curve.to_byte()])?;
     out.write_all(&(header.len() as u64).to_le_bytes())?;
     out.write_all(&header)?;
 
-    let raw_start = MAGIC.len() + 8 + header.len();
+    let raw_start = PREAMBLE + header.len();
     let padding = align_up(raw_start, RAW_ALIGN) - raw_start;
     out.write_all(&vec![0u8; padding])?;
 
@@ -339,9 +367,12 @@ where
     Ok(())
 }
 
-/// Map `path` and locate its header, returning the mapping, the header's byte range and the
-/// offset the raw region starts at.
-fn map_prover_context(path: &Path) -> Result<(Arc<Mmap>, std::ops::Range<usize>, usize)> {
+/// Map `path` and locate its header, returning the mapping, the curve it is for, the header's byte
+/// range and the offset the raw region starts at.
+#[allow(clippy::type_complexity)]
+fn map_prover_context(
+    path: &Path,
+) -> Result<(Arc<Mmap>, CurveKind, std::ops::Range<usize>, usize)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
 
     // SAFETY:
@@ -365,7 +396,7 @@ fn map_prover_context(path: &Path) -> Result<(Arc<Mmap>, std::ops::Range<usize>,
     );
 
     ensure!(
-        map.len() >= MAGIC.len() + 8,
+        map.len() >= PREAMBLE,
         "{} is too short to be a parameter file",
         path.display()
     );
@@ -376,13 +407,15 @@ fn map_prover_context(path: &Path) -> Result<(Arc<Mmap>, std::ops::Range<usize>,
             std::str::from_utf8(MAGIC).unwrap_or("<binary>")
         );
     }
+    let curve = CurveKind::from_byte(map[MAGIC.len()])
+        .with_context(|| format!("reading {}", path.display()))?;
 
     let header_len = u64::from_le_bytes(
-        map[MAGIC.len()..MAGIC.len() + 8]
+        map[MAGIC.len() + 1..PREAMBLE]
             .try_into()
             .expect("the slice is exactly 8 bytes"),
     ) as usize;
-    let header_start = MAGIC.len() + 8;
+    let header_start = PREAMBLE;
     let header_end = header_start
         .checked_add(header_len)
         .context("header length overflows")?;
@@ -394,7 +427,7 @@ fn map_prover_context(path: &Path) -> Result<(Arc<Mmap>, std::ops::Range<usize>,
     );
     let raw_start = align_up(header_end, RAW_ALIGN);
 
-    Ok((map, header_start..header_end, raw_start))
+    Ok((map, curve, header_start..header_end, raw_start))
 }
 
 /// Map `path` and rebuild the context, with committed polynomials as views into the mapping.
@@ -404,7 +437,11 @@ where
     PCS: CommitmentScheme<Field = F>,
 {
     let path = path.as_ref();
-    let (map, header, raw_start) = map_prover_context(path)?;
+    let (map, curve, header, raw_start) = map_prover_context(path)?;
+    curve.ensure_is(
+        CurveKind::of_field_or_err::<F>()?,
+        &format!("{}", path.display()),
+    )?;
 
     let config = bincode::config::standard();
     let header = &map[header];
@@ -435,24 +472,29 @@ where
 /// generated for *before* parsing a model at that capacity.
 pub fn read_prover_setup_id(path: impl AsRef<Path>) -> Result<SetupId> {
     let path = path.as_ref();
-    let (map, header, _) = map_prover_context(path)?;
+    let (map, _, header, _) = map_prover_context(path)?;
     let (setup, _) =
         bincode::serde::decode_from_slice(&map[header], bincode::config::standard())
             .with_context(|| format!("decoding the setup identity of {}", path.display()))?;
     Ok(setup)
 }
 
-/// Write a verifier context to `path`.
+/// Write a verifier context for `curve` to `path`.
 ///
 /// Small enough to encode whole — it holds commitments, not the polynomials behind them — so
-/// unlike the prover context this is a plain encoding behind a magic number. The magic earns its
-/// place by turning a stale or foreign file into a clear error instead of a decode that succeeds
-/// into nonsense.
-pub fn save_verifier_context<V: Serialize>(path: impl AsRef<Path>, ctx: &V) -> Result<()> {
+/// unlike the prover context this is a plain encoding behind a magic number and the curve. The
+/// magic earns its place by turning a stale or foreign file into a clear error instead of a decode
+/// that succeeds into nonsense.
+pub fn save_verifier_context<V: Serialize>(
+    path: impl AsRef<Path>,
+    curve: CurveKind,
+    ctx: &V,
+) -> Result<()> {
     let path = path.as_ref();
     let mut out =
         BufWriter::new(File::create(path).with_context(|| format!("creating {}", path.display()))?);
     out.write_all(VK_MAGIC)?;
+    out.write_all(&[curve.to_byte()])?;
     bincode::serde::encode_into_std_write(ctx, &mut out, bincode::config::standard())
         .with_context(|| format!("encoding {}", path.display()))?;
     out.flush()
@@ -460,12 +502,16 @@ pub fn save_verifier_context<V: Serialize>(path: impl AsRef<Path>, ctx: &V) -> R
     Ok(())
 }
 
-/// Read a verifier context written by [`save_verifier_context`].
-pub fn load_verifier_context<V: DeserializeOwned>(path: impl AsRef<Path>) -> Result<V> {
+/// Read a verifier context written by [`save_verifier_context`], refusing one for a curve other
+/// than `curve`.
+pub fn load_verifier_context<V: DeserializeOwned>(
+    path: impl AsRef<Path>,
+    curve: CurveKind,
+) -> Result<V> {
     let path = path.as_ref();
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     ensure!(
-        bytes.len() >= VK_MAGIC.len(),
+        bytes.len() > VK_MAGIC.len(),
         "{} is too short to be a verifier context file",
         path.display()
     );
@@ -476,9 +522,10 @@ pub fn load_verifier_context<V: DeserializeOwned>(path: impl AsRef<Path>) -> Res
             std::str::from_utf8(VK_MAGIC).unwrap_or("<binary>")
         );
     }
-    let (ctx, _) =
-        bincode::serde::decode_from_slice(&bytes[VK_MAGIC.len()..], bincode::config::standard())
-            .with_context(|| format!("decoding {}", path.display()))?;
+    let (recorded, rest) = CurveKind::split_tag(&bytes[VK_MAGIC.len()..])?;
+    recorded.ensure_is(curve, &format!("{}", path.display()))?;
+    let (ctx, _) = bincode::serde::decode_from_slice(rest, bincode::config::standard())
+        .with_context(|| format!("decoding {}", path.display()))?;
     Ok(ctx)
 }
 
@@ -487,6 +534,7 @@ mod tests {
     use super::*;
     use crate::{
         Element, Tensor,
+        curve::ProvingCurve,
         iop::context::VerifierContext,
         layers::{Layer, einsum::EinSum},
         model::{Model, test::quantize_model},
@@ -552,41 +600,41 @@ mod tests {
     /// The point of the format: a context that has been saved and mapped back must still produce
     /// proofs that verify. Anything wrong with the offsets, the ordering or the raw layout shows
     /// up here as a failed proof rather than as a subtly wrong one.
-    #[test]
-    fn roundtrips_and_still_proves() {
+    fn roundtrips_and_still_proves<C: ProvingCurve>() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ctx.pk");
 
         let (model, inputs, mut store) = quantized();
         let padded = crate::padding::pad_model(model.clone()).unwrap();
         let (prover_ctx, verifier_ctx) = padded
-            .generate_contexts::<F, Pcs>(&SrsSource::insecure_for_tests())
+            .generate_contexts::<C::F, C::Pcs>(&SrsSource::insecure_for_tests())
             .unwrap();
 
         save_prover_context(&path, &prover_ctx).unwrap();
-        let loaded = load_prover_context::<F, Pcs>(&path).unwrap();
+        assert_eq!(read_curve(&path).unwrap(), C::KIND);
+        let loaded = load_prover_context::<C::F, C::Pcs>(&path).unwrap();
 
         // Prove with the mapped context and verify against the original verifier context: the
         // commitments must still match the evaluations that came back out of the file.
         let input_tensors = padded.prepare_inputs(inputs).unwrap();
         let trace = padded.run(input_tensors, &mut store).unwrap();
-        let (proof, io) =
-            crate::Prover::<F, T, Pcs>::prove(&loaded, trace, &padded).expect("proving failed");
-        verify::<_, T, Pcs>(&verifier_ctx, proof, io).expect("a mapped context must still prove");
+        let (proof, io) = crate::Prover::<C::F, T, C::Pcs>::prove(&loaded, trace, &padded)
+            .expect("proving failed");
+        verify::<_, T, C::Pcs>(&verifier_ctx, proof, io)
+            .expect("a mapped context must still prove");
     }
 
-    /// A context built from a ceremony transcript proves and verifies like a fresh one, and
-    /// records which transcript it came from.
-    #[test]
-    fn proves_with_a_ceremony_srs() {
+    /// A context built from a ceremony transcript, in the curve's own format, proves and verifies
+    /// like a fresh one, and records which transcript it came from.
+    fn proves_with_a_ceremony_srs<C: ProvingCurve>() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("challenge");
-        crate::srs::ceremony_tests::write_transcript(&transcript, F::from(987654321u64), 16, None);
-        let srs = SrsSource::ceremony(&transcript, None).unwrap();
+        crate::srs::ceremony::write_for_tests(C::KIND, &transcript, 987654321, 16);
+        let srs = SrsSource::ceremony(&transcript, C::KIND, None).unwrap();
 
         let (model, inputs, mut store) = quantized();
         let padded = crate::padding::pad_model(model.clone()).unwrap();
-        let (prover_ctx, verifier_ctx) = padded.generate_contexts::<F, Pcs>(&srs).unwrap();
+        let (prover_ctx, verifier_ctx) = padded.generate_contexts::<C::F, C::Pcs>(&srs).unwrap();
         assert!(matches!(
             prover_ctx.setup.srs,
             Some(crate::srs::SrsKind::Ceremony { ref name, .. }) if name == "challenge"
@@ -594,40 +642,129 @@ mod tests {
 
         let input_tensors = padded.prepare_inputs(inputs).unwrap();
         let trace = padded.run(input_tensors, &mut store).unwrap();
-        let (proof, io) =
-            crate::Prover::<F, T, Pcs>::prove(&prover_ctx, trace, &padded).expect("proving failed");
-        verify::<_, T, Pcs>(&verifier_ctx, proof, io).expect("a ceremony SRS must verify");
+        let (proof, io) = crate::Prover::<C::F, T, C::Pcs>::prove(&prover_ctx, trace, &padded)
+            .expect("proving failed");
+        verify::<_, T, C::Pcs>(&verifier_ctx, proof, io).expect("a ceremony SRS must verify");
     }
 
     /// The saved file must be dominated by the raw region, not by bincode. If that stops being
     /// true the format has lost its reason to exist.
-    #[test]
-    fn evaluations_are_stored_raw() {
+    fn evaluations_are_stored_raw<C: ProvingCurve>() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ctx.pk");
 
         let (model, _, _) = quantized();
         let padded = crate::padding::pad_model(model).unwrap();
         let (prover_ctx, _) = padded
-            .generate_contexts::<F, Pcs>(&SrsSource::insecure_for_tests())
+            .generate_contexts::<C::F, C::Pcs>(&SrsSource::insecure_for_tests())
             .unwrap();
 
         let expected_raw: usize = prover_ctx
             .commitment_ctx
             .model_poly_lengths()
             .iter()
-            .map(|len| len * std::mem::size_of::<F>())
+            .map(|len| len * std::mem::size_of::<C::F>())
             .sum();
 
         save_prover_context(&path, &prover_ctx).unwrap();
         let size = std::fs::metadata(&path).unwrap().len() as usize;
         let map = unsafe { MmapOptions::new().map(&File::open(&path).unwrap()) }.unwrap();
-        let header_len = u64::from_le_bytes(map[8..16].try_into().unwrap()) as usize;
+        let header_len =
+            u64::from_le_bytes(map[MAGIC.len() + 1..PREAMBLE].try_into().unwrap()) as usize;
 
         assert_eq!(
-            size - align_up(16 + header_len, RAW_ALIGN),
+            size - align_up(PREAMBLE + header_len, RAW_ALIGN),
             expected_raw,
             "the raw region should hold exactly the evaluations"
+        );
+    }
+
+    fn rejects_a_truncated_file<C: ProvingCurve>() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctx.pk");
+        let (model, _, _) = quantized();
+        let padded = crate::padding::pad_model(model).unwrap();
+        let (prover_ctx, _) = padded
+            .generate_contexts::<C::F, C::Pcs>(&SrsSource::insecure_for_tests())
+            .unwrap();
+        save_prover_context(&path, &prover_ctx).unwrap();
+
+        // Drop the tail of the raw region; the recorded lengths no longer fit the mapping.
+        let full = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &full[..full.len() - std::mem::size_of::<C::F>()]).unwrap();
+        assert!(
+            load_prover_context::<C::F, C::Pcs>(&path).is_err(),
+            "a truncated raw region must be refused"
+        );
+    }
+
+    /// The identity must survive the file, and be readable without decoding the context: that is
+    /// what lets a caller learn the capacity before parsing a model at it.
+    fn setup_id_survives_the_file_and_can_be_peeked<C: ProvingCurve>() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctx.pk");
+
+        let (model, _, _) = quantized();
+        let padded = crate::padding::pad_model(model).unwrap();
+        let (mut prover_ctx, verifier_ctx) = padded
+            .generate_contexts::<C::F, C::Pcs>(&SrsSource::insecure_for_tests())
+            .unwrap();
+        prover_ctx.setup = prover_ctx
+            .setup
+            .with_model(ModelId::hashed("dense", [7; 32]));
+
+        save_prover_context(&path, &prover_ctx).unwrap();
+        assert_eq!(read_prover_setup_id(&path).unwrap(), prover_ctx.setup);
+        assert_eq!(
+            load_prover_context::<C::F, C::Pcs>(&path).unwrap().setup,
+            prover_ctx.setup
+        );
+
+        let vk_path = dir.path().join("ctx.vk");
+        save_verifier_context(&vk_path, C::KIND, &verifier_ctx).unwrap();
+        assert_eq!(read_curve(&vk_path).unwrap(), C::KIND);
+        let loaded: VerifierContext<C::F, C::Pcs> =
+            load_verifier_context(&vk_path, C::KIND).unwrap();
+        assert_eq!(loaded.setup, verifier_ctx.setup);
+    }
+
+    crate::curve::test_on_each_curve!(
+        roundtrips_and_still_proves,
+        proves_with_a_ceremony_srs,
+        evaluations_are_stored_raw,
+        rejects_a_truncated_file,
+        setup_id_survives_the_file_and_can_be_peeked,
+    );
+
+    /// Parameters of one curve are refused by name when loaded for the other, before anything is
+    /// decoded into the wrong field.
+    #[test]
+    fn refuses_parameters_of_the_other_curve() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pk, vk) = (dir.path().join("ctx.pk"), dir.path().join("ctx.vk"));
+        let (model, _, _) = quantized();
+        let padded = crate::padding::pad_model(model).unwrap();
+        type Bls = crate::curve::Bls12_381;
+        let (prover_ctx, verifier_ctx) = padded
+            .generate_contexts::<<Bls as ProvingCurve>::F, <Bls as ProvingCurve>::Pcs>(
+                &SrsSource::insecure_for_tests(),
+            )
+            .unwrap();
+        save_prover_context(&pk, &prover_ctx).unwrap();
+        save_verifier_context(&vk, CurveKind::Bls12_381, &verifier_ctx).unwrap();
+
+        let err = format!("{:#}", load_prover_context::<F, Pcs>(&pk).unwrap_err());
+        assert!(
+            err.contains("is for BLS12-381, but this run uses BN254"),
+            "{err}"
+        );
+        let err = format!(
+            "{:#}",
+            load_verifier_context::<VerifierContext<F, Pcs>>(&vk, CurveKind::Bn254).unwrap_err()
+        );
+        assert!(
+            err.contains("is for BLS12-381, but this run uses BN254"),
+            "{err}"
         );
     }
 
@@ -640,55 +777,7 @@ mod tests {
             load_prover_context::<F, Pcs>(&path).is_err(),
             "a file without the magic must be refused, not reinterpreted"
         );
-    }
-
-    #[test]
-    fn rejects_a_truncated_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ctx.pk");
-        let (model, _, _) = quantized();
-        let padded = crate::padding::pad_model(model).unwrap();
-        let (prover_ctx, _) = padded
-            .generate_contexts::<F, Pcs>(&SrsSource::insecure_for_tests())
-            .unwrap();
-        save_prover_context(&path, &prover_ctx).unwrap();
-
-        // Drop the tail of the raw region; the recorded lengths no longer fit the mapping.
-        let full = std::fs::read(&path).unwrap();
-        std::fs::write(&path, &full[..full.len() - std::mem::size_of::<F>()]).unwrap();
-        assert!(
-            load_prover_context::<F, Pcs>(&path).is_err(),
-            "a truncated raw region must be refused"
-        );
-    }
-
-    /// The identity must survive the file, and be readable without decoding the context: that is
-    /// what lets a caller learn the capacity before parsing a model at it.
-    #[test]
-    fn setup_id_survives_the_file_and_can_be_peeked() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ctx.pk");
-
-        let (model, _, _) = quantized();
-        let padded = crate::padding::pad_model(model).unwrap();
-        let (mut prover_ctx, verifier_ctx) = padded
-            .generate_contexts::<F, Pcs>(&SrsSource::insecure_for_tests())
-            .unwrap();
-        prover_ctx.setup = prover_ctx
-            .setup
-            .with_model(ModelId::hashed("dense", [7; 32]));
-
-        save_prover_context(&path, &prover_ctx).unwrap();
-        assert_eq!(read_prover_setup_id(&path).unwrap(), prover_ctx.setup);
-        assert_eq!(
-            load_prover_context::<F, Pcs>(&path).unwrap().setup,
-            prover_ctx.setup
-        );
-
-        let vk_path = dir.path().join("ctx.vk");
-        save_verifier_context(&vk_path, &verifier_ctx).unwrap();
-        let loaded: VerifierContext<F, Pcs> = load_verifier_context(&vk_path).unwrap();
-        assert_eq!(loaded.setup, verifier_ctx.setup);
+        assert!(read_curve(&path).is_err());
     }
 
     #[test]
@@ -697,7 +786,7 @@ mod tests {
         let path = dir.path().join("not-a.vk");
         std::fs::write(&path, b"this is not a verifier context either").unwrap();
         assert!(
-            load_verifier_context::<VerifierContext<F, Pcs>>(&path).is_err(),
+            load_verifier_context::<VerifierContext<F, Pcs>>(&path, CurveKind::Bn254).is_err(),
             "a file without the magic must be refused, not reinterpreted"
         );
     }
@@ -705,7 +794,7 @@ mod tests {
     fn setup_id() -> SetupId {
         SetupId {
             zkml_version: "v2.0.1-1-gabc123".to_string(),
-            pcs: "HyperKZG<Bls12_381>".to_string(),
+            pcs: "HyperKZG<Bn254>".to_string(),
             model: ModelId::hashed("gpt2.Q8_0.gguf", [1; 32]),
             input_shapes: vec![vec![1usize].into()],
             capacity: Some(64),

@@ -13,7 +13,7 @@ const ATTEMPTS: u32 = 5;
 const MIN_WAIT_MS: u64 = 1000;
 const MAX_WAIT_MS: u64 = 100000;
 
-/// How long to wait when a GW-linked error occured before polling again.
+/// How long to wait when a GW-linked error occurred before polling again.
 const IDLE_POLL_INTERVAL_MS: u64 = 5000;
 
 pub fn retry_operation<F, T, E: std::fmt::Debug>(func: F, log: impl Fn() -> String) -> Result<T, E>
@@ -191,7 +191,10 @@ impl ConnContext {
     }
 }
 
-pub async fn run(args: crate::RunMode, tenstore: GenStore) -> anyhow::Result<()> {
+pub async fn run<C: zkml::curve::ProvingCurve>(
+    args: crate::RunMode,
+    tenstore: GenStore,
+) -> anyhow::Result<()> {
     let RunMode::Http {
         gw_url,
         address,
@@ -215,6 +218,7 @@ pub async fn run(args: crate::RunMode, tenstore: GenStore) -> anyhow::Result<()>
         "failed to generate a non-empty worker name"
     );
     info!("gateway URL: {gw_url}");
+    info!("proving over {}", C::KIND);
     info!("operator address: {address}");
     info!("worker unique name: {worker_name}");
     info!(
@@ -282,7 +286,7 @@ pub async fn run(args: crate::RunMode, tenstore: GenStore) -> anyhow::Result<()>
             }
 
             // 4. Process job & submit proof
-            match process_job(job, job_tenstore.clone(), &model_fetcher).await {
+            match process_job::<C>(job, job_tenstore.clone(), &model_fetcher).await {
                 Ok(proof) => {
                     if proof.is_empty() {
                         let err_msg = format!("proof payload empty for job {job_id}");

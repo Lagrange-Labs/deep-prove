@@ -14,6 +14,7 @@ use tracing::{Span, debug, info};
 use url::Url;
 use zkml::{
     Element, Prover,
+    curve::{CurveKind, ProvingCurve},
     model::Model,
     parser::onnx::FloatOnnxLoader,
     quantization::{AbsoluteMax, ModelMetadata},
@@ -27,12 +28,12 @@ mod lpn;
 /// From a proof request wrapped in a [`DeepProveRequestV1`] and a [`Store`]
 /// implementation (to interact with the PPs), attempt to generate proofs for a
 /// list of inputs.
-async fn run_model_v1<S: Store>(
+async fn run_model_v1<S: Store, C: ProvingCurve>(
     model: DeepProveRequestV1,
     mut model_data_store: S,
     tenstore: GenStore,
     proof_id: String,
-) -> Result<Vec<v1::Output>> {
+) -> Result<Vec<v1::Output<C>>> {
     info!("Proving inference");
     let DeepProveRequestV1 {
         model,
@@ -63,7 +64,7 @@ async fn run_model_v1<S: Store>(
     };
 
     let params = model_data_store
-        .get_params(&params_key)
+        .get_params::<C>(&params_key)
         .await
         .context("fetching PPs")?;
     let is_stored_params = params.is_some();
@@ -110,7 +111,7 @@ async fn run_model_v1<S: Store>(
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let _enter = ctx_span.enter();
             let (prover_ctx, verifier_ctx) = model
-                .generate_contexts(&SrsSource::Fresh)
+                .generate_contexts::<C::F, C::Pcs>(&SrsSource::Fresh)
                 .context("generating model")?;
             Ok((prover_ctx, verifier_ctx, model))
         })
@@ -124,7 +125,7 @@ async fn run_model_v1<S: Store>(
         model_data_store
             .insert_params(
                 &params_key,
-                store::Params {
+                store::Params::<C> {
                     prover: prover_ctx,
                     verifier: verifier_ctx,
                 },
@@ -134,7 +135,7 @@ async fn run_model_v1<S: Store>(
         info!("Stored generated proving parameters for reuse");
 
         let store::Params { prover, verifier } = model_data_store
-            .get_params(&params_key)
+            .get_params::<C>(&params_key)
             .await
             .context("fetching PPs after storing")?
             .context("PPs not found after storing")?;
@@ -202,6 +203,13 @@ fn parse_model(bytes: &[u8]) -> anyhow::Result<(Model<Element>, ModelMetadata)> 
 struct Args {
     #[command(subcommand)]
     run_mode: RunMode,
+
+    /// The curve to prove over: bn254 (the default) or bls12-381. Modes that reuse parameters
+    /// (`one-shot --params`) take the curve from them, and refuse a different one asked for here;
+    /// `verify` reads it from the proof. In gateway mode, it must match the curve the gateway's
+    /// contexts were generated for.
+    #[arg(long, env, value_enum, global = true)]
+    curve: Option<CurveKind>,
 
     /// Tensor store kind. Required by every mode that runs inference; `setup` does not.
     #[arg(long, env, value_enum)]
@@ -443,6 +451,7 @@ enum RunMode {
 async fn main() -> anyhow::Result<()> {
     let Args {
         run_mode,
+        curve,
         tensor_store,
         store_cache_size,
         store_root_dir,
@@ -469,11 +478,19 @@ async fn main() -> anyhow::Result<()> {
     };
 
     match run_mode {
-        setup_args @ RunMode::Setup { .. } => immediate::setup(setup_args).await,
+        setup_args @ RunMode::Setup { .. } => immediate::setup(setup_args, curve).await,
         verify_args @ RunMode::Verify { .. } => immediate::verify(verify_args),
-        local_args @ RunMode::OneShot { .. } => immediate::run(local_args, tenstore()?).await,
-        api_args @ RunMode::LocalApi { .. } => api::serve(api_args, tenstore()?).await,
-        http_args @ RunMode::Http { .. } => lpn::http::run(http_args, tenstore()?).await,
+        local_args @ RunMode::OneShot { .. } => {
+            immediate::run(local_args, tenstore()?, curve).await
+        }
+        api_args @ RunMode::LocalApi { .. } => {
+            let curve = curve.unwrap_or_default();
+            zkml::with_curve!(curve, C => api::serve::<C>(api_args, tenstore()?).await)
+        }
+        http_args @ RunMode::Http { .. } => {
+            let curve = curve.unwrap_or_default();
+            zkml::with_curve!(curve, C => lpn::http::run::<C>(http_args, tenstore()?).await)
+        }
     }
 }
 

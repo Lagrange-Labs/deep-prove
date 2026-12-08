@@ -213,6 +213,7 @@ mod tests {
 
     use crate::{
         Claim,
+        curve::{CurveKind, ProvingCurve},
         lookup::table::Table,
         poly_commit::{
             context::{CHUNK_SIZE_THRESHOLD, GlobalCommitmentContext},
@@ -222,14 +223,18 @@ mod tests {
         rng_from_env_or_random,
         tensor::CommitmentId,
     };
-    type F = crate::curve::F;
-
-    type Pcs = crate::curve::Pcs;
 
     #[rstest]
     #[case::no_chunked_committed_polys(false)]
     #[case::chunked_committed_polys(true)]
-    fn test_poly_commit(#[case] chunked_committed_polys: bool) -> anyhow::Result<()> {
+    fn test_poly_commit(
+        #[case] chunked_committed_polys: bool,
+        #[values(CurveKind::Bn254, CurveKind::Bls12_381)] curve: CurveKind,
+    ) -> anyhow::Result<()> {
+        crate::with_curve!(curve, C => poly_commit_on::<C>(chunked_committed_polys))
+    }
+
+    fn poly_commit_on<C: ProvingCurve>(chunked_committed_polys: bool) -> anyhow::Result<()> {
         use parking_lot::RwLockWriteGuard;
 
         let lock = if chunked_committed_polys {
@@ -254,7 +259,7 @@ mod tests {
                 let num_vars = rng.gen_range(10..16);
                 (
                     CommitmentId::from(format!("model_poly_{i}")),
-                    DensePolynomial::<F>::random(num_vars, &mut rng),
+                    DensePolynomial::<C::F>::random(num_vars, &mut rng),
                 )
             })
             .collect();
@@ -263,7 +268,7 @@ mod tests {
 
         let lookup_ctx = [Table::new_gelu(1.0, 1.0, 10)];
 
-        let (prover_ctx, verifier_ctx) = GlobalCommitmentContext::<F, Pcs>::new(
+        let (prover_ctx, verifier_ctx) = GlobalCommitmentContext::<C::F, C::Pcs>::new(
             max_witness_num_vars,
             model_polys.clone(),
             lookup_ctx.iter().collect_vec().as_slice(),
@@ -275,12 +280,12 @@ mod tests {
         let gen_point = |num_vars, rng: &mut StdRng| {
             let mut point = vec![];
             for _ in 0..num_vars {
-                point.push(F::rand(rng))
+                point.push(C::F::rand(rng))
             }
             point
         };
 
-        let mut commit_prover = CommitmentProver::<F, Pcs>::default();
+        let mut commit_prover = CommitmentProver::<C::F, C::Pcs>::default();
 
         // compute claims for model polynomials
         let model_claims = model_polys
@@ -307,7 +312,7 @@ mod tests {
         // compute claim for tables
         let table_claims = lookup_ctx
             .iter()
-            .filter_map(|table| table.committed_columns::<F>().map(|poly| (table, poly)))
+            .filter_map(|table| table.committed_columns::<C::F>().map(|poly| (table, poly)))
             .map(|(table, poly)| {
                 let point = gen_point(poly.num_vars(), &mut rng);
                 let eval = poly.evaluate(&point)?;
@@ -322,7 +327,7 @@ mod tests {
         let witness_polys = (0..num_witness_polys)
             .map(|_| {
                 let num_vars = rng.gen_range(10..max_witness_num_vars);
-                DensePolynomial::<F>::random(num_vars, &mut rng)
+                DensePolynomial::<C::F>::random(num_vars, &mut rng)
             })
             .collect_vec();
 
@@ -373,7 +378,7 @@ mod tests {
         let mut transcript = Blake3Transcript::new(b"commit test");
         let proof = commit_prover.prove(&prover_ctx, &witness_commitments, &mut transcript)?;
 
-        let mut commit_verifier = CommitmentVerifier::<F, Pcs>::default();
+        let mut commit_verifier = CommitmentVerifier::<C::F, C::Pcs>::default();
 
         commit_verifier.add_common_claims(model_claims);
 

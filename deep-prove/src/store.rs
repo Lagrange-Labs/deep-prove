@@ -34,6 +34,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 use zkml::{
     Element, ProverContext,
+    curve::{CurveKind, ProvingCurve},
     iop::context::VerifierContext,
     model::Model,
     quantization::{ModelMetadata, ScalingStrategyKind},
@@ -51,13 +52,12 @@ pub struct ModelKey {
     pub scaling_input_hash: Option<String>,
 }
 
-type F = zkml::curve::F;
-type Pcs = zkml::curve::Pcs;
-
+/// Proving parameters over the curve `C`, stored under a key that names the curve.
 #[derive(Serialize, Deserialize)]
-pub struct Params {
-    pub prover: ProverContext<'static, F, Pcs>,
-    pub verifier: VerifierContext<F, Pcs>,
+#[serde(bound = "")]
+pub struct Params<C: ProvingCurve> {
+    pub prover: ProverContext<'static, C::F, C::Pcs>,
+    pub verifier: VerifierContext<C::F, C::Pcs>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,16 +68,16 @@ pub struct ScaledModel {
 
 pub trait Store: Clone {
     /// Try to get the params from store.
-    fn get_params(
+    fn get_params<C: ProvingCurve>(
         &mut self,
         key: &ParamsKey,
-    ) -> impl Future<Output = anyhow::Result<Option<Params>>> + Send;
+    ) -> impl Future<Output = anyhow::Result<Option<Params<C>>>> + Send;
 
     /// Store the params.
-    fn insert_params(
+    fn insert_params<C: ProvingCurve>(
         &mut self,
         key: &ParamsKey,
-        params: Params,
+        params: Params<C>,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     /// Try to get the model from store. If not present, initialize the value with the given function, store it and return.
@@ -124,12 +124,12 @@ impl S3Store {
 }
 
 impl Store for S3Store {
-    fn get_params(
+    fn get_params<C: ProvingCurve>(
         &mut self,
         key: &ParamsKey,
-    ) -> impl Future<Output = anyhow::Result<Option<Params>>> + Send {
+    ) -> impl Future<Output = anyhow::Result<Option<Params<C>>>> + Send {
         async move {
-            let key = params_key(key);
+            let key = params_key(key, C::KIND);
             let S3Store { store, fs_cache } = self;
 
             // Try read from FS cache first
@@ -149,7 +149,7 @@ impl Store for S3Store {
             match store.get(&key).await {
                 Ok(result) => {
                     let bytes = result.bytes().await?;
-                    let value = postcard::from_bytes::<Params>(&bytes)
+                    let value = postcard::from_bytes::<Params<C>>(&bytes)
                         .context("decoding params value from S3")?;
 
                     // Cache to FS
@@ -172,15 +172,15 @@ impl Store for S3Store {
         }
     }
 
-    fn insert_params(
+    fn insert_params<C: ProvingCurve>(
         &mut self,
         key: &ParamsKey,
-        params: Params,
+        params: Params<C>,
     ) -> impl Future<Output = anyhow::Result<()>> + Send {
         async move {
             let value_bytes: Vec<u8> =
                 postcard::to_allocvec(&params).context("serializing params to store")?;
-            let key = params_key(key);
+            let key = params_key(key, C::KIND);
             let S3Store { store, fs_cache } = self;
 
             // Write to FS cache first
@@ -746,12 +746,12 @@ pub struct MemStore {
 pub struct MemStoreInner {}
 
 impl Store for MemStore {
-    fn get_params(
+    fn get_params<C: ProvingCurve>(
         &mut self,
         key: &ParamsKey,
-    ) -> impl Future<Output = anyhow::Result<Option<Params>>> + Send {
+    ) -> impl Future<Output = anyhow::Result<Option<Params<C>>>> + Send {
         async move {
-            let key = params_key(key);
+            let key = params_key(key, C::KIND);
             let guard = self.pps.lock().unwrap();
             guard
                 .get(&key)
@@ -760,13 +760,13 @@ impl Store for MemStore {
         }
     }
 
-    fn insert_params(
+    fn insert_params<C: ProvingCurve>(
         &mut self,
         key: &ParamsKey,
-        params: Params,
+        params: Params<C>,
     ) -> impl Future<Output = anyhow::Result<()>> + Send {
         async move {
-            let key = params_key(key);
+            let key = params_key(key, C::KIND);
             let mut guard = self.pps.lock().unwrap();
             let bytes = postcard::to_allocvec(&params).context("serializing params to store")?;
             guard.insert(key, bytes);
@@ -813,14 +813,20 @@ enum KeyKind {
     Model,
 }
 
-/// A store key for parameters
-fn params_key(ParamsKey { model_file_hash }: &ParamsKey) -> Key {
+/// A store key for parameters over `curve`. BN254 parameters keep the key they had before the
+/// curve became a choice; other curves add theirs as a path segment.
+fn params_key(ParamsKey { model_file_hash }: &ParamsKey, curve: CurveKind) -> Key {
     let prefix = KeyKind::Params.to_string();
     let prefix = prefix.as_str();
     let pkg_major_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
         .map(|version| Cow::from(version.major.to_string()))
         .unwrap_or_else(|_| Cow::from("version-unknown"));
-    Path::from_iter([prefix, &pkg_major_version, model_file_hash])
+    match curve {
+        CurveKind::Bn254 => Path::from_iter([prefix, &pkg_major_version, model_file_hash]),
+        CurveKind::Bls12_381 => {
+            Path::from_iter([prefix, &pkg_major_version, "bls12-381", model_file_hash])
+        }
+    }
 }
 
 /// A store key for a scaled model

@@ -13,7 +13,8 @@ pub enum DeepProveRequest {
 
 /// A versioned enum representing a deep prove proving response
 #[derive(Serialize, Deserialize)]
-pub enum DeepProveResponse {
+#[serde(bound = "")]
+pub enum DeepProveResponse<C: zkml::curve::ProvingCurve> {
     /// Version 1
-    V1(v1::DeepProveResponse),
+    V1(v1::DeepProveResponse<C>),
 }

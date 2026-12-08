@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ark_bls12_381::Bls12_381;
+use ark_bn254::Bn254;
 use ark_std::rand::{
     SeedableRng,
     rngs::{OsRng, StdRng},
@@ -23,10 +24,10 @@ use dp_crypto::arkyper::{CommitmentScheme, HyperKZG};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-mod ceremony;
+use crate::curve::CurveKind;
+
+pub mod ceremony;
 pub use ceremony::Ceremony;
-#[cfg(test)]
-pub(crate) use ceremony::tests as ceremony_tests;
 
 /// Where the SRS comes from.
 #[derive(Clone, derive_more::Debug)]
@@ -38,7 +39,7 @@ pub enum SrsSource {
     /// the seed can forge proofs. For tests and development only.
     Pinned(#[debug("<redacted>")] [u8; 32]),
     /// The output of a public powers-of-tau ceremony. Sound without trusting anyone, as long as
-    /// one ceremony participant was honest. HyperKZG over BLS12-381 only.
+    /// one ceremony participant was honest. HyperKZG only, over the ceremony's curve.
     Ceremony(Ceremony),
 }
 
@@ -49,10 +50,15 @@ pub enum SrsKind {
     Fresh,
     #[display("pinned trapdoor (INSECURE)")]
     Pinned,
-    /// A ceremony transcript: its file name, and its SHA-256 digest in hex, which is what to
-    /// compare against the digest published for it.
-    #[display("ceremony {name} (SHA-256 {digest})")]
-    Ceremony { name: String, digest: String },
+    /// A ceremony transcript: its file name, and its digest in hex (BLAKE2b-512 for BN254,
+    /// SHA-256 for BLS12-381, named by `hash`), which is what to compare against the digest
+    /// published for it.
+    #[display("ceremony {name} ({hash} {digest})")]
+    Ceremony {
+        name: String,
+        hash: String,
+        digest: String,
+    },
 }
 
 impl SrsSource {
@@ -85,10 +91,18 @@ impl SrsSource {
         Self::Pinned(seed)
     }
 
-    /// The ceremony transcript at `path`, checked against `expected_digest` (SHA-256) when given.
-    /// See [`Ceremony::open`].
-    pub fn ceremony(path: impl AsRef<Path>, expected_digest: Option<[u8; 32]>) -> Result<Self> {
-        Ok(Self::Ceremony(Ceremony::open(path, expected_digest)?))
+    /// The transcript of a `curve` ceremony at `path`, checked against `expected_digest` when
+    /// given. See [`Ceremony::open`].
+    pub fn ceremony(
+        path: impl AsRef<Path>,
+        curve: CurveKind,
+        expected_digest: Option<&[u8]>,
+    ) -> Result<Self> {
+        Ok(Self::Ceremony(Ceremony::open(
+            path,
+            curve,
+            expected_digest,
+        )?))
     }
 
     /// What to record about this source in the parameters it produces.
@@ -97,8 +111,9 @@ impl SrsSource {
             Self::Fresh => SrsKind::Fresh,
             Self::Pinned(_) => SrsKind::Pinned,
             Self::Ceremony(c) => SrsKind::Ceremony {
-                name: c.name.clone(),
-                digest: hex::encode(c.digest),
+                name: c.name().to_owned(),
+                hash: c.hash_name().to_owned(),
+                digest: hex::encode(c.digest()),
             },
         }
     }
@@ -119,19 +134,21 @@ impl SrsSource {
 /// the setup. `--srs-ceremony` removes that trust.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct SrsArgs {
-    /// Load the SRS from a BLS12-381 powers-of-tau ceremony transcript, in the uncompressed
-    /// challenge format of the Zcash `powersoftau` tool, e.g. Zcash's final challenge (`2^21`
-    /// powers) or Filecoin's `challenge_19` (`2^27`). Nobody knows its trapdoor, so the
-    /// parameters need no trusted setup party. It must hold at least as many powers as the model
-    /// needs.
+    /// Load the SRS from a powers-of-tau ceremony transcript of the curve in use. Nobody knows its
+    /// trapdoor, so the parameters need no trusted setup party. It must hold at least as many
+    /// powers as the model needs. For BN254: a snarkjs `.ptau` file, e.g. the Perpetual Powers of
+    /// Tau's `ppot_0080_<k>.ptau`. For BLS12-381: an uncompressed challenge of the Zcash
+    /// `powersoftau` tool, e.g. Zcash's final challenge (`2^21` powers) or Filecoin's
+    /// `challenge_19` (`2^27`).
     #[arg(long, value_name = "TRANSCRIPT", conflicts_with = "kzg_trapdoor_file")]
     pub srs_ceremony: Option<PathBuf>,
 
-    /// The SHA-256 digest (64 hex characters, as printed by `sha256sum`) published for the
-    /// `--srs-ceremony` file. Without it the file is checked to be well-formed, but not tied to
-    /// the public ceremony.
-    #[arg(long, value_name = "SHA256", requires = "srs_ceremony", value_parser = parse_digest)]
-    pub srs_ceremony_digest: Option<[u8; 32]>,
+    /// The digest published for the `--srs-ceremony` file, in hex: BLAKE2b-512 for BN254 (128
+    /// characters, as printed by `b2sum`), SHA-256 for BLS12-381 (64 characters, as printed by
+    /// `sha256sum`). Without it the file is checked to be well-formed, but not tied to the public
+    /// ceremony.
+    #[arg(long, value_name = "DIGEST", requires = "srs_ceremony", value_parser = parse_digest)]
+    pub srs_ceremony_digest: Option<Digest>,
 
     /// INSECURE, for development only: file holding a 32-byte hex seed to derive the KZG
     /// trapdoor from, making the SRS reproducible. Anyone holding it can forge proofs.
@@ -140,11 +157,15 @@ pub struct SrsArgs {
 }
 
 impl SrsArgs {
-    /// The source these flags ask for. A ceremony transcript is mapped and hashed here, so a bad
-    /// file or digest fails before any work is done.
-    pub fn source(&self) -> Result<SrsSource> {
+    /// The source these flags ask for, for a run over `curve`. A ceremony transcript is mapped and
+    /// hashed here, so a bad file or digest fails before any work is done.
+    pub fn source(&self, curve: CurveKind) -> Result<SrsSource> {
         if let Some(path) = &self.srs_ceremony {
-            return SrsSource::ceremony(path, self.srs_ceremony_digest);
+            return SrsSource::ceremony(
+                path,
+                curve,
+                self.srs_ceremony_digest.as_ref().map(|d| d.0.as_slice()),
+            );
         }
         if let Some(path) = &self.kzg_trapdoor_file {
             warn!(
@@ -158,11 +179,19 @@ impl SrsArgs {
     }
 }
 
-fn parse_digest(hex_digest: &str) -> Result<[u8; 32], String> {
-    hex::decode(hex_digest.trim())
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|bytes: Vec<u8>| format!("expected 32 bytes, found {}", bytes.len()))
+/// A ceremony digest as given on the command line: 32 bytes (SHA-256) or 64 (BLAKE2b-512). Which
+/// one the curve needs is checked when the transcript is opened.
+#[derive(Clone, Debug)]
+pub struct Digest(pub Vec<u8>);
+
+fn parse_digest(hex_digest: &str) -> Result<Digest, String> {
+    let bytes = hex::decode(hex_digest.trim()).map_err(|e| e.to_string())?;
+    match bytes.len() {
+        32 | 64 => Ok(Digest(bytes)),
+        n => Err(format!(
+            "expected 32 bytes (SHA-256) or 64 (BLAKE2b-512), found {n}"
+        )),
+    }
 }
 
 /// Building a commitment scheme's setup from an [`SrsSource`].
@@ -193,30 +222,29 @@ impl<T: CommitmentScheme> SrsSetup for T {
     }
 }
 
-impl SrsSetup for HyperKZG<Bls12_381> {
-    fn srs_setup(
-        srs: &SrsSource,
-        max_num_vars: usize,
-    ) -> Result<(Self::ProverSetup, Self::VerifierSetup)> {
-        match srs {
-            SrsSource::Ceremony(c) => c.hyperkzg_keys(max_num_vars),
-            _ => Ok(Self::test_setup(&mut srs.rng()?, max_num_vars)),
+/// `SrsSetup` for a HyperKZG scheme over a curve, taking that curve's ceremonies.
+macro_rules! hyperkzg_srs_setup {
+    ($scheme:ty, $transcript:ident) => {
+        impl SrsSetup for $scheme {
+            fn srs_setup(
+                srs: &SrsSource,
+                max_num_vars: usize,
+            ) -> Result<(Self::ProverSetup, Self::VerifierSetup)> {
+                match srs {
+                    SrsSource::Ceremony(c) => c.$transcript()?.hyperkzg_keys(max_num_vars),
+                    _ => Ok(Self::test_setup(&mut srs.rng()?, max_num_vars)),
+                }
+            }
         }
-    }
+    };
 }
 
+hyperkzg_srs_setup!(HyperKZG<Bn254>, bn254);
+hyperkzg_srs_setup!(HyperKZG<Bls12_381>, bls12_381);
 #[cfg(feature = "cuda")]
-impl SrsSetup for dp_crypto::arkyper::HyperKZGGpu<Bls12_381> {
-    fn srs_setup(
-        srs: &SrsSource,
-        max_num_vars: usize,
-    ) -> Result<(Self::ProverSetup, Self::VerifierSetup)> {
-        match srs {
-            SrsSource::Ceremony(c) => c.hyperkzg_keys(max_num_vars),
-            _ => Ok(Self::test_setup(&mut srs.rng()?, max_num_vars)),
-        }
-    }
-}
+hyperkzg_srs_setup!(dp_crypto::arkyper::HyperKZGGpu<Bn254>, bn254);
+#[cfg(feature = "cuda")]
+hyperkzg_srs_setup!(dp_crypto::arkyper::HyperKZGGpu<Bls12_381>, bls12_381);
 
 #[cfg(test)]
 mod tests {

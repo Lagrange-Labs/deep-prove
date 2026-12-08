@@ -16,13 +16,17 @@ use tracing_subscriber::{EnvFilter, fmt};
 use zkml::parser::onnx::FloatOnnxLoader;
 
 use serde::{Deserialize, Serialize};
-use zkml::{Element, Prover, verify};
+use zkml::{
+    Element, Prover,
+    curve::{CurveKind, ProvingCurve},
+    verify,
+};
 
 use rmp_serde::encode::to_vec_named;
 
-type F = zkml::curve::F;
-// the hasher type is chosen depending on the feature flag inside the mpcs crate
-type Pcs = zkml::curve::Pcs;
+/// The field of the curve `C`.
+type F<C> = <C as ProvingCurve>::F;
+type Pcs<C> = <C as ProvingCurve>::Pcs;
 
 type Transcript = Blake3Transcript;
 
@@ -55,6 +59,10 @@ struct Args {
     /// Specific indices to use for calibration
     #[arg(long, value_delimiter = ',', value_parser = parse_usize)]
     calibration_indices: Option<Vec<usize>>,
+
+    /// The curve to prove over.
+    #[arg(long, value_enum, default_value_t)]
+    curve: CurveKind,
 }
 
 // Helper function to parse a single usize
@@ -89,7 +97,9 @@ pub fn main() -> anyhow::Result<()> {
     tracing::subscriber::set_global_default(subscriber).expect("Failed to set global subscriber");
     timed_core::set_output(Output::CSV("deepprove.csv".to_string()));
     let args = Args::parse();
-    run(args).context("error running bench:")?;
+    let curve = args.curve;
+    info!("Proving over {curve}");
+    zkml::with_curve!(curve, C => run::<C>(args)).context("error running bench:")?;
 
     Ok(())
 }
@@ -256,7 +266,7 @@ fn read_model(args: &Args, inputs: &InputJSON) -> Result<(Model<Element>, ModelM
     }
 }
 
-fn run(args: Args) -> anyhow::Result<()> {
+fn run<C: ProvingCurve>(args: Args) -> anyhow::Result<()> {
     init_csv_recorder(["accuracy", "proof_size"], &args.bench).unwrap();
 
     info!("== Reading Model ==");
@@ -309,7 +319,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     let ctx = if !args.skip_proving {
         Some(
             model
-                .generate_contexts::<F, Pcs>(&zkml::srs::SrsSource::Fresh)
+                .generate_contexts::<F<C>, Pcs<C>>(&zkml::srs::SrsSource::Fresh)
                 .expect("unable to generate context"),
         )
     } else {
@@ -390,9 +400,12 @@ fn run(args: Args) -> anyhow::Result<()> {
         info!("== Proving ==");
         let metrics = Metrics::new();
 
-        let (proof, io) =
-            Prover::<F, Transcript, Pcs>::prove(&ctx.as_ref().as_ref().unwrap().0, trace, &model)
-                .expect("unable to generate proof");
+        let (proof, io) = Prover::<F<C>, Transcript, Pcs<C>>::prove(
+            &ctx.as_ref().as_ref().unwrap().0,
+            trace,
+            &model,
+        )
+        .expect("unable to generate proof");
 
         // Serialize proof using MessagePack and calculate size in KB
         let proof_bytes = to_vec_named(&proof)?;

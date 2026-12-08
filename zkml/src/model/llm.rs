@@ -983,7 +983,9 @@ where
 #[cfg(test)]
 mod test {
     use crate::{
-        Number, Shape, init_test_logging,
+        Number, Shape,
+        curve::ProvingCurve,
+        init_test_logging,
         iop::{ProverContext, chunking::LLMChunkingStrategy},
         model::{
             llm::{Driver, LLMVerifierContext, WithMaxContext},
@@ -1010,7 +1012,8 @@ mod test {
     use tenstore::GenStore;
     use tracing::info;
 
-    fn test_llm_driver_generic_prove_gpt2<const DISTRIBUTE_PROVE: bool>() -> anyhow::Result<()> {
+    fn test_llm_driver_generic_prove_gpt2<C: ProvingCurve, const DISTRIBUTE_PROVE: bool>()
+    -> anyhow::Result<()> {
         const MAX_CONTEXT: usize = 10;
         init_test_logging("debug");
 
@@ -1023,7 +1026,7 @@ mod test {
         .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
 
         let (prover_ctx, verifier_ctx) = driver
-            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .context::<C::F, C::Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
             .with_max_context(MAX_CONTEXT);
 
         driver.model.describe();
@@ -1062,15 +1065,34 @@ mod test {
         Ok(())
     }
 
-    #[test]
-    fn test_llm_driver_distributed_prove_gpt2() -> anyhow::Result<()> {
-        test_llm_driver_generic_prove_gpt2::<true>()
+    mod test_llm_driver_distributed_prove_gpt2 {
+        use super::*;
+
+        #[test]
+        fn bn254() -> anyhow::Result<()> {
+            test_llm_driver_generic_prove_gpt2::<crate::curve::Bn254, true>()
+        }
+
+        #[test]
+        fn bls12_381() -> anyhow::Result<()> {
+            test_llm_driver_generic_prove_gpt2::<crate::curve::Bls12_381, true>()
+        }
     }
 
-    #[test]
-    #[ignore = "Sequential case covered already by distributed prove test, use this test only when checking performance to ensure sequential proving is used"]
-    fn test_llm_driver_prove_gpt2() -> anyhow::Result<()> {
-        test_llm_driver_generic_prove_gpt2::<false>()
+    mod test_llm_driver_prove_gpt2 {
+        use super::*;
+
+        #[test]
+        #[ignore = "Sequential case covered already by distributed prove test, use this test only when checking performance to ensure sequential proving is used"]
+        fn bn254() -> anyhow::Result<()> {
+            test_llm_driver_generic_prove_gpt2::<crate::curve::Bn254, false>()
+        }
+
+        #[test]
+        #[ignore = "Sequential case covered already by distributed prove test, use this test only when checking performance to ensure sequential proving is used"]
+        fn bls12_381() -> anyhow::Result<()> {
+            test_llm_driver_generic_prove_gpt2::<crate::curve::Bls12_381, false>()
+        }
     }
 
     #[test]

@@ -2,21 +2,23 @@ use dp_crypto::arkyper::transcript::blake3::Blake3Transcript;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
-use zkml::{IO, Proof as ZkmlProof, inputs::Input, iop::context::VerifierContext, verify};
+use zkml::{
+    IO, Proof as ZkmlProof, curve::ProvingCurve, inputs::Input, iop::context::VerifierContext,
+    verify,
+};
 
-/// The extension field the proving system is based on.
-pub type F = zkml::curve::F;
 pub type T = Blake3Transcript;
-pub type Pcs = zkml::curve::Pcs;
 
-/// A wrapper for a proof and its ancillaries, required by the verifying process.
+/// A wrapper for a proof over the curve `C` and its ancillaries, required by the verifying
+/// process.
 #[derive(Serialize, Deserialize)]
-pub struct Provable {
-    pub proof: ZkmlProof<F, Pcs>,
-    pub io: IO<F>,
-    pub ctx: VerifierContext<F, Pcs>,
+#[serde(bound = "")]
+pub struct Provable<C: ProvingCurve> {
+    pub proof: ZkmlProof<C::F, C::Pcs>,
+    pub io: IO<C::F>,
+    pub ctx: VerifierContext<C::F, C::Pcs>,
 }
-impl Provable {
+impl<C: ProvingCurve> Provable<C> {
     pub fn verify(self) -> anyhow::Result<()> {
         verify::<_, T, _>(&self.ctx, self.proof, self.io)
     }
