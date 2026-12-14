@@ -37,31 +37,17 @@ impl LookupInputConfig {
                     norm_vars - 1,
                 )]
             }
-            LookupVariant::Normalisation {
-                normalised_sum_value,
-                ..
-            } => {
-                if normalised_sum_value.is_none() {
-                    vec![LogUpVerifierInstance::<F>::new(
-                        shift_check_constant_challenge,
-                        shift_check_column_sep,
-                        shift_table.num_columns(),
-                        ProofType::Lookup,
-                        norm_vars - 1,
-                    )]
-                } else {
-                    vec![
-                        LogUpVerifierInstance::<F>::new(
-                            shift_check_constant_challenge,
-                            shift_check_column_sep,
-                            shift_table.num_columns(),
-                            ProofType::Lookup,
-                            norm_vars - 1,
-                        );
-                        2
-                    ]
-                }
-            }
+            // One lookup per chunk of each range check of each check.
+            LookupVariant::Normalisation { .. } => vec![
+                LogUpVerifierInstance::<F>::new(
+                    shift_check_constant_challenge,
+                    shift_check_column_sep,
+                    shift_table.num_columns(),
+                    ProofType::Lookup,
+                    norm_vars - 1,
+                );
+                self.variant.norm_lookups_per_chunk()
+            ],
             _ => unreachable!("Already checked for Standard and GLU cases"),
         }
     }

@@ -8,7 +8,7 @@ DeepProve is a framework for proving inference of neural networks using cryptogr
 
 **First-class LLM support**: DeepProve proves end-to-end inference for transformer-based LLMs including **GPT-2**, **Gemma 3**, and **Llama 2**, covering all transformer layer types from embeddings through to next-token argmax. MLP and CNN inference is also supported.
 
-The framework quantizes weights and activations into a fixed zero-centered range. The default range is `[-2^11, 2^11-1]` (12-bit symmetric quantization); the bit width can be set via the `ZKML_BIT_LEN` environment variable (typical values: 8, 10, 12, 16).
+The framework quantizes weights and activations into a fixed zero-centered range. The default range is `[-2^15, 2^15-1]` (16-bit symmetric quantization); the bit width can be set via the `ZKML_BIT_LEN` environment variable (typical values: 8, 10, 12, 16).
 
 ## How DeepProve Works
 

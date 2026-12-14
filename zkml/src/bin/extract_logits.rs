@@ -52,6 +52,11 @@ struct Args {
     /// The (flat) tokens to use as input instead of text (overrides --text)
     #[arg(long, value_delimiter = ',')]
     tokens: Option<Vec<usize>>,
+
+    /// Seed drawing the passages of the calibration corpus quantization is calibrated over;
+    /// drawn at random if not given.
+    #[arg(long)]
+    quantization_seed: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -289,6 +294,7 @@ where
 {
     let model_type = M::default();
     let tokenizer = model_type.load_tokenizer(&format)?;
+    let quantization_seed = zkml::params::quantization_seed_or_random(args.quantization_seed);
     let user_tokens = if let Some(tokens) = &args.tokens {
         eprintln!("Using provided tokens!");
         tokens
@@ -330,7 +336,8 @@ where
         );
         driver.model.reset();
 
-        let (driver_int, metadata) = driver.into_provable_llm_with_transform::<M>(&tokenizer)?;
+        let (driver_int, metadata) =
+            driver.into_provable_llm_with_transform::<M>(&tokenizer, quantization_seed)?;
 
         // Run provable mode
         let logits_int = run_multi_sample_generation::<_, _>(
@@ -371,7 +378,7 @@ where
         driver.model.reset();
 
         let (mut driver_int, metadata) =
-            driver.into_provable_llm_with_transform::<M>(&tokenizer)?;
+            driver.into_provable_llm_with_transform::<M>(&tokenizer, quantization_seed)?;
         driver_int.with_max_context(max_context);
 
         // Run provable mode

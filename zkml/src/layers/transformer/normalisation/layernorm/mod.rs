@@ -21,11 +21,9 @@ use crate::{
     lookup::{
         context::LookupWitnessGen,
         operation::{LookupOp, decomposer::ChunkingInfo, variant::LookupVariant},
-        table::SHIFT_CHECK_TABLE_BIT_SIZE,
     },
     padding::PaddingMode,
     poly_commit::verifier::VerifierCommitment,
-    quantization,
     tensor::{CommitmentId, TensorTypeParam},
 };
 use std::collections::HashMap;
@@ -471,34 +469,8 @@ impl QuantizeOp for LayerNorm<f32> {
 
         let input_scaling_factor = input_scaling[0];
 
-        // We want to calculate the largest quantisation domain that will allow us to fit the magnitude normalisation check into
-        // a single shift check table. This means we need twice the error bound to have a bit length <= SHIFT_CHECK_TABLE_BIT_SIZE.
-        // The error bound is normalisation_dim_size * (1.0 / normalisation_scaling_factor + 0.25) so we can rearrange to find the normalisation_scaling_factor that will allow us to fit into the table.
-        // The rearrangement gives us (2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25 >= 1.0 / normalisation_scaling_factor, so normalisation_scaling_factor >= 1.0 / ((2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25).
-        let minimum_normalising_scale = 2.0
-            / ((1u64 << (SHIFT_CHECK_TABLE_BIT_SIZE - 1)) as f32
-                / self.normalisation_dim_size as f32
-                - 1.0);
-
-        // The scale is calculated as (float_max - float_min) / (quant_max - quant_min)
-        let mut normalisation_bits = *quantization::BIT_LEN;
-        let norm_max = (self.normalisation_dim_size() as f32).sqrt();
-        let norm_min = -norm_max;
-
-        let mut test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-        while test_scale < minimum_normalising_scale && normalisation_bits > 1 {
-            normalisation_bits -= 1;
-            test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-        }
-
-        let norm_quant_min: Element = -1 << (normalisation_bits - 1);
-        let norm_quant_max: Element = (1 << (normalisation_bits - 1)) - 1;
-        let normalisation_scaling_factor = ScalingFactor::from_parts(
-            norm_max,
-            norm_min,
-            test_scale,
-            (norm_quant_min, norm_quant_max),
-        );
+        let normalisation_scaling_factor =
+            super::normalised_output_scaling(self.normalisation_dim_size());
 
         let output_scaling = output_scalings[0];
 
@@ -621,13 +593,15 @@ mod tests {
                 _ => panic!("Input rank too high for test"),
             }
             .to_string();
+            // Requantised, as every LayerNorm input in a model is (a residual addition, the
+            // embeddings): left at its full matmul width (37 bits at BIT_LEN = 16), the input
+            // overflows the norm's fixed-point arithmetic.
             let dense = EinSum::<f32>::new(
                 equation.to_owned(),
                 vec![Some(weight.into())],
                 vec![Some(bias.into())],
             )
-            .unwrap()
-            .no_requant();
+            .unwrap();
 
             let output_shape = dense
                 .output_shapes(

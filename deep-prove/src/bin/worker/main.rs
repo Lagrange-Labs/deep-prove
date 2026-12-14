@@ -324,8 +324,8 @@ enum RunMode {
         #[arg(long, required = true)]
         out: PathBuf,
 
-        /// Seed for the random sequence quantization is calibrated over. Recorded in the
-        /// parameters, so it need not be remembered; drawn at random if not given.
+        /// Seed drawing the passages of the calibration corpus quantization is calibrated over.
+        /// Recorded in the parameters, so it need not be remembered; drawn at random if not given.
         #[arg(long)]
         quantization_seed: Option<u64>,
 
@@ -411,8 +411,9 @@ enum RunMode {
         #[arg(long, conflicts_with_all = ["inputs", "srs_ceremony", "kzg_trapdoor_file"])]
         params: Option<PathBuf>,
 
-        /// Seed for the random sequence quantization is calibrated over (LLM only); drawn at
-        /// random if not given. With `--params`, the seed recorded in the parameters is used.
+        /// Seed drawing the passages of the calibration corpus quantization is calibrated over
+        /// (LLM only); drawn at random if not given. With `--params`, the seed recorded in the
+        /// parameters is used.
         #[arg(long, conflicts_with_all = ["inputs", "params"])]
         quantization_seed: Option<u64>,
 

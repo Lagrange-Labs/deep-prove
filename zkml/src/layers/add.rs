@@ -312,13 +312,21 @@ impl AddQuantInfo {
                 }
             };
 
-        // Now we need to make sure we can actually perform the requantisation, if not we sacrifice some accuracy to make it possible
-        let max_multiplier = std::cmp::max(left_multiplier, right_multiplier);
-        let max_mult_bit_size = ceil_log2(max_multiplier as usize);
-        let lhs_input_bit_size = left_scaling.bit_size();
-        let rhs_input_bit_size = right_scaling.bit_size();
-        let max_input_bit_size = std::cmp::max(lhs_input_bit_size, rhs_input_bit_size);
-        let mut total_bit_size = max_mult_bit_size + max_input_bit_size + 2; // +1 for the addition of left and right and an additional + 1 for the sign
+        // Now we need to make sure we can actually perform the requantisation, if not we sacrifice some accuracy to make it possible.
+        //
+        // Each product is bounded by its own multiplier and its own input: pairing the larger
+        // multiplier with the larger input instead overstates the width whenever they belong to
+        // different sides (e.g. a narrow residual with a large multiplier added to a wide,
+        // un-requantised matmul output with a small one), and the shifting below then wipes out
+        // the small multiplier entirely.
+        let product_bit_size = |multiplier: Element, scaling: &ScalingFactor| {
+            ceil_log2(multiplier.max(1) as usize) + scaling.bit_size()
+        };
+        let max_product_bit_size = std::cmp::max(
+            product_bit_size(left_multiplier, left_scaling),
+            product_bit_size(right_multiplier, right_scaling),
+        );
+        let mut total_bit_size = max_product_bit_size + 2; // +1 for the addition of left and right and an additional + 1 for the sign
 
         while total_bit_size >= 63 {
             total_bit_size -= 1;

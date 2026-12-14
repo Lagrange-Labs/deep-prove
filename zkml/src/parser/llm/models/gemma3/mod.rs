@@ -1,6 +1,6 @@
 use crate::parser::{
     Load,
-    llm::{HFTokenizer, LLMMetadata, models::LLMModelLoader, tokenizer::TokenizerLoader},
+    llm::{HFTokenizer, LLMMetadata, Token, models::LLMModelLoader, tokenizer::TokenizerLoader},
 };
 use anyhow::Context;
 
@@ -77,10 +77,32 @@ pub fn is_gemma3_model(names: &[String]) -> bool {
     is_gemma3 && is_text_only
 }
 
+/// The tokens that end a Gemma 3 generation: `<eos>` ends a sequence and `<end_of_turn>` a chat
+/// turn, and Hugging Face's generation config for Gemma 3 stops on both. The model files only
+/// name one each, and not the same one (`<end_of_turn>` in GGUF, `<eos>` in `config.json`), so both
+/// are added, by name, to whatever the files declare: the model stops the same way whatever the
+/// format it is loaded from.
+const GEMMA3_END_TOKENS: [&str; 2] = ["<eos>", "<end_of_turn>"];
+
+/// The end-of-sequence tokens of a Gemma 3 model: `declared` by its files, plus the ids of
+/// [`GEMMA3_END_TOKENS`] that `token_id` finds in its vocabulary, sorted and deduplicated.
+fn gemma3_eos_tokens(
+    declared: impl IntoIterator<Item = usize>,
+    token_id: impl Fn(&str) -> Option<usize>,
+) -> Vec<Token> {
+    let mut ids = declared
+        .into_iter()
+        .chain(GEMMA3_END_TOKENS.iter().filter_map(|token| token_id(token)))
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().map(Token::from).collect()
+}
+
 impl TokenizerLoader<RawGGUF> for Gemma3 {
     fn load_tokenizer(&self, raw: &RawGGUF) -> anyhow::Result<HFTokenizer> {
         let loader = raw.loader()?;
-        let tokenizer = HFTokenizer::sentencepiece_from_gguf(&loader)?;
+        let tokenizer = HFTokenizer::from_gguf(&loader)?;
         Ok(tokenizer)
     }
 }
@@ -113,7 +135,16 @@ impl ModelLoader<RawGGUF> for Gemma3 {
 
     fn parse(&self, raw: &RawGGUF) -> anyhow::Result<(Model<f32>, Self::Metadata)> {
         let loader = raw.loader()?;
-        let config = LLMConfig::from_gguf(&loader, "gemma3", self.max_ctx_length)?;
+        let mut config = LLMConfig::from_gguf(&loader, "gemma3", self.max_ctx_length)?;
+        let tokens = loader
+            .metadata::<Vec<candle_core::quantized::gguf_file::Value>>("tokenizer.ggml.tokens")
+            .context("tokenizer.ggml.tokens metadata not found")?;
+        config.eos_tokens =
+            gemma3_eos_tokens(config.eos_tokens.iter().map(|t| usize::from(*t)), |token| {
+                tokens
+                    .iter()
+                    .position(|t| t.to_string().is_ok_and(|s| s == token))
+            });
 
         let sliding_window = loader
             .metadata::<usize>(&loader.sliding_window_key("gemma3"))
@@ -185,10 +216,18 @@ impl ModelLoader<RawSafeTensors> for Gemma3 {
         let vocab_size = cfg
             .get::<usize, _>("vocab_size")
             .context("vocab_size not found")?;
-        let eos_token = cfg
-            .get::<u64, _>("eos_token_id")
-            .context("eos_token_id not found")?
-            .into();
+        // `eos_token_id` is either one id or a list of ids.
+        let declared_eos = match cfg.get::<u64, _>("eos_token_id") {
+            Some(id) => vec![id as usize],
+            None => cfg
+                .get::<Vec<u64>, _>("eos_token_id")
+                .context("eos_token_id not found")?
+                .into_iter()
+                .map(|id| id as usize)
+                .collect(),
+        };
+        let tokenizer = HFTokenizer::from_tokenizer_json_path(raw.tokenizer_path())?;
+        let eos_tokens = gemma3_eos_tokens(declared_eos, |token| tokenizer.token_id(token));
 
         let llm_config = LLMConfig {
             model_name: "gemma3".to_string(),
@@ -205,7 +244,7 @@ impl ModelLoader<RawSafeTensors> for Gemma3 {
             },
             norm_epsilon,
             vocab_size,
-            eos_token,
+            eos_tokens,
         };
 
         // Structure: Gemma3 uses RMSNorm + RoPE and no final projection
@@ -462,7 +501,7 @@ pub mod tests {
         assert_eq!(config.context_length, 32768);
         assert_eq!(config.norm_epsilon, 1e-6);
         assert_eq!(config.vocab_size, 262144);
-        assert_eq!(config.eos_token, 106usize.into());
+        assert_eq!(config.eos_tokens, vec![1usize.into(), 106usize.into()]);
         let input = Tensor::new(vec![1].into(), vec![1562_f32])?;
         model.run_float(vec![input], &mut GenStore::default())?;
         Ok(())
@@ -1131,7 +1170,7 @@ pub mod safe_tests {
         assert_eq!(config.context_length, 2048);
         assert_eq!(config.norm_epsilon, 1e-6);
         assert_eq!(config.vocab_size, 262144);
-        assert_eq!(config.eos_token, 1usize.into());
+        assert_eq!(config.eos_tokens, vec![1usize.into(), 106usize.into()]);
         let input = Tensor::new(vec![1].into(), vec![1562_f32])?;
         model.run_float(vec![input], &mut GenStore::default())?;
         Ok(())
@@ -1146,7 +1185,11 @@ pub mod safe_tests {
         let max_context = 12;
         let raw = RawSafeTensors::from_hugging_face_cached(GEMMA3_SAFE_MODEL)?;
         let (driver, _metadata) = Driver::load_from_model(Gemma3::new(), &raw, Some(max_context))?
-            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+            .into_provable_llm(
+                &Gemma3::new().load_tokenizer(&raw)?,
+                crate::seed_from_env_or_rng(),
+                None,
+            )?;
 
         let tokenizer = Gemma3::new().load_tokenizer(&raw)?;
         let user_tokens = tokenizer.tokenize("The sky is");

@@ -108,43 +108,60 @@ fn build_sumcheck_expression<F: PrimeField>(
     // `poly` is replaced in each term of the expression by `C_1*P_1 + C_2*P_2 + ... + C_M*P_M`,
     // where `C_1,...,C_M` are the coefficients found in `chunked_poly_info` for each claim of
     // the polynomial `P` to be batched
-    chunked_poly_info
-        .into_iter()
-        .try_fold(
-            (Expression::Constant(F::ZERO), 0, 0),
-            |(expr, total_num_terms, total_polys), chunked_poly_info| {
-                let new_expr = chunked_poly_info
-                    .batching_coefficients
+    let (mut terms, mut total_num_terms, mut total_polys) = (vec![], 0, 0);
+    for chunked_poly_info in chunked_poly_info {
+        for (i, chunk_coeffs) in chunked_poly_info
+            .batching_coefficients
+            .into_iter()
+            .enumerate()
+        {
+            ensure!(
+                chunk_coeffs.len() == chunked_poly_info.num_chunks,
+                "Expected {} chunk challenges, found {}",
+                chunked_poly_info.num_chunks,
+                chunk_coeffs.len()
+            );
+            let chunk_poly_expr = balanced_sum(
+                chunk_coeffs
                     .into_iter()
                     .enumerate()
-                    .try_fold(expr, |inner_expr, (i, chunk_coeffs)| {
-                        ensure!(
-                            chunk_coeffs.len() == chunked_poly_info.num_chunks,
-                            "Expected {} chunk challenges, found {}",
-                            chunked_poly_info.num_chunks,
-                            chunk_coeffs.len()
-                        );
-                        let chunk_poly_expr = chunk_coeffs.into_iter().enumerate().fold(
-                            Expression::Constant(F::ZERO),
-                            |inner_expr, (chunk_index, coeff)| {
-                                inner_expr
-                                    + Expression::Constant(coeff)
-                                        * Expression::WitIn((total_polys + chunk_index) as u16)
-                            },
-                        );
-                        Ok(inner_expr
-                            + Expression::Challenge(0, total_num_terms + i, F::ONE, F::ZERO)
-                                * chunk_poly_expr
-                                * Expression::WitIn((total_num_terms + i + eq_offset) as u16))
-                    })?;
-                Ok((
-                    new_expr,
-                    total_num_terms + chunked_poly_info.num_claims,
-                    total_polys + chunked_poly_info.num_chunks,
-                ))
-            },
-        )
-        .map(|(expr, _, _)| expr)
+                    .map(|(chunk_index, coeff)| {
+                        Expression::Constant(coeff)
+                            * Expression::WitIn((total_polys + chunk_index) as u16)
+                    })
+                    .collect(),
+            );
+            terms.push(
+                Expression::Challenge(0, total_num_terms + i, F::ONE, F::ZERO)
+                    * chunk_poly_expr
+                    * Expression::WitIn((total_num_terms + i + eq_offset) as u16),
+            );
+        }
+        total_num_terms += chunked_poly_info.num_claims;
+        total_polys += chunked_poly_info.num_chunks;
+    }
+    Ok(balanced_sum(terms))
+}
+
+/// The sum of `terms` as a balanced tree of additions, of depth `⌈log₂ n⌉`. Folding `+` over them
+/// instead would build a chain as deep as their number (thousands of claims in the opening proof
+/// of a large model), deep enough for the recursive walks over expressions to overflow the stack.
+fn balanced_sum<F: PrimeField>(mut terms: Vec<Expression<F>>) -> Expression<F> {
+    if terms.is_empty() {
+        return Expression::Constant(F::ZERO);
+    }
+    while terms.len() > 1 {
+        let mut pairs = terms.into_iter();
+        terms = std::iter::from_fn(|| {
+            let left = pairs.next()?;
+            Some(match pairs.next() {
+                Some(right) => left + right,
+                None => left,
+            })
+        })
+        .collect();
+    }
+    terms.pop().expect("one term left")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -197,6 +214,73 @@ pub(crate) fn identity_eval<F: PrimeField>(r1: &[F], r2: &[F]) -> F {
         let one = F::ONE;
         eval * (*r1_i * *r2_i + (one - *r1_i) * (one - *r2_i))
     })
+}
+
+#[cfg(test)]
+mod balanced_sum_tests {
+    use super::*;
+    use ark_bn254::Fr;
+
+    /// Depth of the tree of additions at the root of `expr`.
+    fn sum_depth(expr: &Expression<Fr>) -> usize {
+        match expr {
+            Expression::Sum(a, b) => 1 + sum_depth(a).max(sum_depth(b)),
+            _ => 0,
+        }
+    }
+
+    /// Monomials of `e`, sorted, as text.
+    fn monomials(e: &Expression<Fr>) -> Vec<String> {
+        let mut terms = e
+            .get_monomial_terms()
+            .into_iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>();
+        terms.sort();
+        terms
+    }
+
+    fn terms(n: usize) -> Vec<Expression<Fr>> {
+        (0..n)
+            .map(|i| Expression::Constant(Fr::from(i as u64 + 1)) * Expression::WitIn(i as u16))
+            .collect()
+    }
+
+    #[test]
+    fn test_balanced_sum() {
+        for n in [0usize, 1, 2, 3, 7, 1000] {
+            let terms = terms(n);
+            let balanced = balanced_sum(terms.clone());
+            let depth = sum_depth(&balanced);
+            assert!(
+                depth <= n.max(1).next_power_of_two().ilog2() as usize,
+                "{n} terms summed {depth} deep"
+            );
+            // The same polynomial as the sum folded term by term.
+            let folded = terms
+                .into_iter()
+                .fold(Expression::Constant(Fr::from(0u64)), |acc, t| acc + t);
+            assert_eq!(monomials(&balanced), monomials(&folded), "{n} terms");
+        }
+    }
+
+    /// As many terms as TinyLlama's opening proof batches, on a stack where a chain of them would
+    /// overflow the expressions' recursive walks.
+    #[test]
+    fn test_balanced_sum_many_terms_small_stack() {
+        const N: usize = 9_773;
+        let count = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let balanced = balanced_sum(terms(N));
+                assert!(sum_depth(&balanced) <= 14);
+                monomials(&balanced).len()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(count, N);
+    }
 }
 
 #[cfg(test)]

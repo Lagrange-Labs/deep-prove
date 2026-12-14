@@ -24,6 +24,23 @@ use anyhow::{Result, anyhow, ensure};
 pub mod attention;
 use attention::Gemma3Attention;
 
+/// Requantise the output of the projection `node_id` (the attention output projection or the
+/// feed-forward down projection), which feeds one of Gemma 3's post-attention / post-feed-forward
+/// norms. Left at the full width of its matmul (33 bits at BIT_LEN=12, 41 at 16), the norm's sum
+/// of squares overflows `i64`. The quantisation strategy gives this output the residual stream's
+/// width, so the norm keeps most of the precision it had.
+fn requantise_post_norm_input(model: &mut Model<f32>, node_id: NodeId) -> Result<()> {
+    let Some(Layer::EinSum(einsum)) = model
+        .graph_mut()
+        .node_mut(node_id)
+        .and_then(|node| node.as_inner_mut())
+    else {
+        anyhow::bail!("Expected the input of a Gemma 3 post norm, {node_id}, to be an EinSum");
+    };
+    einsum.enable_requantisation();
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Gemma3Decoder {
     input_rmsnorm: RMSNorm<f32>,
@@ -55,6 +72,7 @@ impl LayerInsertion for Gemma3Decoder {
 
         let (post_attention_id, attention_md) =
             attention_mechanism.add_to_model(model, Some(post_input_norm_id))?;
+        requantise_post_norm_input(model, post_attention_id)?;
 
         let post_attention_norm_id = model.add_consecutive_layer(
             Layer::RMSNorm(post_attention_rmsnorm),
@@ -75,6 +93,7 @@ impl LayerInsertion for Gemma3Decoder {
         model.add_edge(add_id, pre_ffn_norm_id, (0, 0))?;
 
         let (post_ffn_id, ffn_md) = feed_forward.add_to_model(model, Some(pre_ffn_norm_id))?;
+        requantise_post_norm_input(model, post_ffn_id)?;
 
         let post_ffn_norm_id =
             model.add_consecutive_layer(Layer::RMSNorm(post_ffn_rmsnorm), Some(post_ffn_id))?;

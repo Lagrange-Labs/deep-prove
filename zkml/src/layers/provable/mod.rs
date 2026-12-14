@@ -330,8 +330,9 @@ pub struct QuantizeOutput<Op> {
     pub quantized_op: Op,
     /// The scaling factor of the output wires of the operation
     pub(crate) output_scalings: Vec<ScalingFactor>,
-    /// The requant layer to be added to the model, if any
-    pub(crate) requant_layer: Option<Vec<Requant>>,
+    /// The requant layers to be added to the model, if any, each with the output port it
+    /// requantises. Ports not listed keep feeding their successors directly.
+    pub(crate) requant_layer: Option<Vec<(usize, Requant)>>,
     /// Optional rule to apply after quantisation
     pub(crate) post_quant_rule: Option<Box<dyn ModelTransform<Element>>>,
 }
@@ -352,11 +353,29 @@ impl<Op> QuantizeOutput<Op> {
         );
         Self::with_requants(self, vec![requant])
     }
+    /// Requantise every output, the i-th requant applying to the i-th output.
     pub fn with_requants(self, requants: Vec<Requant>) -> Result<Self> {
-        ensure!(self.requant_layer.is_none(), "Requant layer already exists");
         ensure!(
             self.output_scalings.len() == requants.len(),
             "Number of output scalings and requants must be the same"
+        );
+        self.with_port_requants(requants.into_iter().enumerate().collect())
+    }
+    /// Requantise only the given outputs, each requant paired with the output port it applies to.
+    pub fn with_port_requants(self, requants: Vec<(usize, Requant)>) -> Result<Self> {
+        ensure!(self.requant_layer.is_none(), "Requant layer already exists");
+        ensure!(!requants.is_empty(), "No requant given");
+        let mut ports = requants.iter().map(|(port, _)| *port).collect::<Vec<_>>();
+        ports.sort_unstable();
+        ports.dedup();
+        ensure!(
+            ports.len() == requants.len(),
+            "At most one requant per output port"
+        );
+        ensure!(
+            ports.iter().all(|port| *port < self.output_scalings.len()),
+            "Requant output port out of range: the operation has {} outputs, ports {ports:?}",
+            self.output_scalings.len()
         );
         Ok(Self {
             quantized_op: self.quantized_op,
@@ -377,9 +396,9 @@ impl<Op> QuantizeOutput<Op> {
             post_quant_rule: Some(transform),
         })
     }
-    pub fn maybe_requants(self, requant: Option<Vec<Requant>>) -> Result<Self> {
+    pub fn maybe_requants(self, requant: Option<Vec<(usize, Requant)>>) -> Result<Self> {
         match requant {
-            Some(requant) => self.with_requants(requant),
+            Some(requant) => self.with_port_requants(requant),
             None => Ok(self),
         }
     }

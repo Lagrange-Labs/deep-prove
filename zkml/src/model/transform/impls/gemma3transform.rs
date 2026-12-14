@@ -236,9 +236,7 @@ fn rescale_einsum(einsum: &EinSum<f32>, scales: &Tensor<f32>) -> Result<EinSum<f
     if let Some(name) = einsum.name.as_ref() {
         output = output.with_name(name.clone());
     }
-    if !einsum.requantise {
-        output = output.no_requant();
-    }
+    output = output.with_requant_settings_of(einsum);
     Ok(output)
 }
 

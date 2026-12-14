@@ -84,7 +84,7 @@ pub fn is_gpt2_model(names: &[String]) -> bool {
 impl TokenizerLoader<RawGGUF> for GPT2 {
     fn load_tokenizer(&self, raw: &RawGGUF) -> anyhow::Result<HFTokenizer> {
         let loader = raw.loader()?;
-        let tokenizer = HFTokenizer::bpe_from_gguf(&loader)?;
+        let tokenizer = HFTokenizer::from_gguf(&loader)?;
         Ok(tokenizer)
     }
 }
@@ -206,7 +206,7 @@ impl ModelLoader<RawSafeTensors> for GPT2 {
             },
             norm_epsilon,
             vocab_size,
-            eos_token: eos_token.into(),
+            eos_tokens: vec![eos_token.into()],
         };
 
         let structure = gpt2_structure(&llm_config);
@@ -334,7 +334,7 @@ pub mod tests {
         assert_eq!(config.context_length, 1024);
         assert_eq!(config.norm_epsilon, 1e-5);
         assert_eq!(config.vocab_size, 50257);
-        assert_eq!(config.eos_token, 50256usize.into());
+        assert_eq!(config.eos_tokens, vec![50256usize.into()]);
         let input = Tensor::new(vec![1].into(), vec![546.0f32])?;
         model.run_float(vec![input], &mut GenStore::default())?;
         Ok(())
@@ -364,7 +364,7 @@ pub mod tests {
         assert_eq!(config.context_length, 1024);
         assert_eq!(config.norm_epsilon, 1e-5);
         assert_eq!(config.vocab_size, 50257);
-        assert_eq!(config.eos_token, 50256usize.into());
+        assert_eq!(config.eos_tokens, vec![50256usize.into()]);
 
         let input = Tensor::new(vec![1].into(), vec![546.0f32])?;
         model.run_float(vec![input], &mut GenStore::default())?;
@@ -372,8 +372,9 @@ pub mod tests {
     }
 
     /// GPT-2 ties its final projection to the token embedding matrix, but the two are quantized
-    /// into different domains (`Embeddings::quantize_op` uses a 24-bit domain, `EinSum` the
-    /// 12-bit default). They must therefore keep distinct storage keys, since a `CommitmentId` is
+    /// with different scales (`Embeddings::quantize_op` into the residual stream's domain, the
+    /// largest multiple of `BIT_LEN` up to 24 bits, `EinSum` into `BIT_LEN` bits). They must
+    /// therefore keep distinct storage keys, since a `CommitmentId` is
     /// derived from the key: sharing one makes the two differently-scaled tensors collide on a
     /// single committed polynomial, so the final projection ends up proven against the embedding
     /// matrix's commitment. The resulting proof only fails later, inside the verifier's sumcheck,

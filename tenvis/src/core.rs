@@ -146,7 +146,7 @@ impl GlobalContext {
     pub fn from_gguf(gguf_file: &Path, prompt: &str, context_size: usize) -> anyhow::Result<Self> {
         info!("loading model");
         let loader = TensorLoader::from_path(gguf_file)?;
-        let tokenizer = HFTokenizer::sentencepiece_from_gguf(&loader)?;
+        let tokenizer = HFTokenizer::from_gguf(&loader)?;
         let user_tokens = tokenizer.tokenize(prompt);
         let input_shape = Shape::new(vec![user_tokens.len()]);
 
@@ -208,9 +208,9 @@ impl GlobalContext {
 
             let mut min_max_tracker_elt = InferenceTracker::new(InferenceTrackingMode::MinMax);
             let mut store_elt = GenStore::default();
-            // A debugging view, not a proving flow: `RNG_SEED` still picks the calibration.
+            // A debugging view, not a proving flow: `RNG_SEED` still picks the calibration seed.
             let (driver_elt, _metadata) =
-                driver_f32.into_provable_llm(zkml::seed_from_env_or_rng(), None)?;
+                driver_f32.into_provable_llm(&tokenizer, zkml::seed_from_env_or_rng(), None)?;
             let input_tensor = driver_elt.tokens_to_tensor(&user_tokens)?;
             let trace_elt = driver_elt.run_elements_with_tracker(
                 input_tensor,

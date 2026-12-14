@@ -1,5 +1,5 @@
 [files]
-extend-exclude = ["*.nix", "zkml/model_cache/**"]
+extend-exclude = ["*.nix", "zkml/model_cache/**", "zkml/src/quantization/calibration/corpus/**"]
 
 [default]
 check-filename = true

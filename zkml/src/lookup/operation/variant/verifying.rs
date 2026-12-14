@@ -48,40 +48,50 @@ impl LookupVariant {
                 Ok(vec![offset_field + lt_eval * norm_sum_const - evals[0]])
             }
 
-            LookupVariant::Normalisation {
-                normalised_magnitude_value,
-                magnitude_error_bound,
-                normalised_sum_value,
-                ..
-            } => {
-                // If there is no norm sum we just set these to zero (we won't use the values calculated for these if there is no normalised sum value)
-                let (norm_sum, sum_error_bound) = match normalised_sum_value {
-                    Some((v, e)) => (*v, *e),
-                    None => (0, 0),
-                };
-
-                let sum_offset: Element =
-                    (1 << SHIFT_CHECK_TABLE_BIT_SIZE) - 1 - (2 * sum_error_bound);
-                let sum_offset_field: F = sum_offset.to_field();
-
-                let sumsq_offset: Element =
-                    (1 << SHIFT_CHECK_TABLE_BIT_SIZE) - 1 - (2 * magnitude_error_bound);
-                let sumsq_offset_field: F = sumsq_offset.to_field();
-                let norm_sum_const: F = (norm_sum + sum_error_bound).to_field();
-                let norm_magnitude_const: F =
-                    (*normalised_magnitude_value + magnitude_error_bound).to_field();
-
-                let out = evals
+            LookupVariant::Normalisation { .. } => {
+                // For each check, the lookups hold the chunks of `u = s - (t - b)` then those of
+                // `w = 2b - u` on real rows, and zeros on padding rows (see `norm_check_chunks`).
+                // Recombining the chunks gives the evaluations of `u` and `w`, from each of which
+                // the evaluation of the checked quantity `s` follows:
+                //   s = u + lt * (t - b)   and   s = lt * (t + b) - w.
+                // Both must agree: that ties `u + w = 2b` on real rows, so that the range checks
+                // on both prove `|s - t| <= b`.
+                let checks = self.norm_checks();
+                let expected = checks
                     .iter()
-                    .zip([
-                        (sumsq_offset_field, norm_magnitude_const),
-                        (sum_offset_field, norm_sum_const),
-                    ])
-                    .map(|(&inner_eval, (offset, norm_sum))| {
-                        offset + lt_eval * norm_sum - inner_eval
+                    .map(|(_, bound, _)| 2 * norm_check_chunks(*bound))
+                    .sum::<usize>();
+                ensure!(
+                    evals.len() == expected,
+                    "Expected {expected} normalisation evals, found {}",
+                    evals.len()
+                );
+                let chunk_weight: F = ((1u64 << SHIFT_CHECK_TABLE_BIT_SIZE) as Element).to_field();
+                let recombine = |chunk_evals: &[F]| {
+                    chunk_evals
+                        .iter()
+                        .rev()
+                        .fold(F::ZERO, |acc, eval| acc * chunk_weight + eval)
+                };
+                let mut evals = evals;
+                checks
+                    .into_iter()
+                    .map(|(target, bound, _)| {
+                        let chunks = norm_check_chunks(bound);
+                        let (check_evals, rest) = evals.split_at(2 * chunks);
+                        evals = rest;
+                        let (u_evals, w_evals) = check_evals.split_at(chunks);
+                        let lower: F = (target - bound).to_field();
+                        let upper: F = (target + bound).to_field();
+                        let from_u = recombine(u_evals) + lt_eval * lower;
+                        let from_w = lt_eval * upper - recombine(w_evals);
+                        ensure!(
+                            from_u == from_w,
+                            "Normalisation check failed: the two range checks disagree"
+                        );
+                        Ok(from_u)
                     })
-                    .collect::<Vec<F>>();
-                Ok(out)
+                    .collect()
             }
             LookupVariant::Standard | LookupVariant::GLU => Ok(vec![]),
         }
@@ -238,22 +248,16 @@ impl LookupVariant {
     }
 
     /// Internal method to get the number of normalisation lookups per chunk for this variant.
-    fn norm_lookups_per_chunk(&self) -> usize {
+    pub(crate) fn norm_lookups_per_chunk(&self) -> usize {
         match self {
             LookupVariant::Standard | LookupVariant::GLU => 0,
             LookupVariant::Softmax { .. } => 1,
-            LookupVariant::Normalisation {
-                normalised_sum_value,
-                ..
-            } => {
-                if normalised_sum_value.is_none() {
-                    // In this case we only have to check the sum of squares so we only have one check per chunk
-                    1
-                } else {
-                    // have to check both the sum and the sum of squares so we have two checks per chunk
-                    2
-                }
-            }
+            // Each check range checks two values, each split in chunks (see `norm_check_chunks`).
+            LookupVariant::Normalisation { .. } => self
+                .norm_checks()
+                .iter()
+                .map(|(_, bound, _)| 2 * norm_check_chunks(*bound))
+                .sum(),
         }
     }
 }

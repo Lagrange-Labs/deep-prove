@@ -152,6 +152,18 @@ path = "examples/chunk_cifar.rs"
 name = "chunk-llm"
 path = "examples/chunk_llm.rs"
 
+[[example]]
+name = "llm-layer-drift"
+path = "examples/llm_layer_drift.rs"
+
+[[example]]
+name = "llm-accuracy-eval"
+path = "examples/llm_accuracy_eval.rs"
+
+[[example]]
+name = "llm-vs-reference"
+path = "examples/llm_vs_reference.rs"
+
 [lints.clippy]
 dbg_macro = "deny"
 print_stderr = "deny"

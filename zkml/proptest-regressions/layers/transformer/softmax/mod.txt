@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e90f44dbe939c69f7589acb5772c312af0681c9ce6d6f9742db4a1d328b5d23c # shrinks to input = SoftmaxInput { n: 3, data: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+cc 776d823cb1178696eb7194ffd075b727e932d10578c72e43f70d2589b635026b # shrinks to input = SoftmaxInput { n: 3, data: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.62396413, -1.1847618, 0.8751304] }

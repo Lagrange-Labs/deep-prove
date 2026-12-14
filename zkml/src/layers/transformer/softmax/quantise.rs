@@ -158,7 +158,14 @@ impl Softmax<f32> {
 
         // Now we can calculate the relative error
         let input_error_factor = input_sf.min(1.0 / input_scaling.scale());
-        let first_part = (1.0 / (2.0 * input_error_factor)).exp() - 1.0;
+        // The exp table's input is off by up to two table steps, `2 / input_sf`, always upwards:
+        // the lookup rounds its rescaled input as `ceil(x + 1/2)` (negate, shift, negate, for
+        // consistency with the proving side), up to 1.5 steps above `x`, and the fixed-point
+        // multiplier adds up to a fraction of a step on the elements far from the row's maximum.
+        // When the input is coarser than the table (e.g. 12-bit inputs), its own half step bounds
+        // the error more loosely still.
+        let first_part =
+            ((2.0 / input_sf).exp() - 1.0).max((1.0 / (2.0 * input_error_factor)).exp() - 1.0);
         let table_max_value: Element = 1 + (-1 << initial_power);
         let val_too_large_error = (table_max_value as f32 / input_sf).exp();
         let other_error_part = table_rounding.max(val_too_large_error);

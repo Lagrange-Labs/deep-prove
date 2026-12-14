@@ -3520,7 +3520,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dp-crypto"
 version = "0.1.0"
-source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#108782e4938bd826104095ed5714442614c811b0"
+source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#56d8fe934369bdbe0fbe20ad8688575c9ee841a5"
 dependencies = [
  "anyhow",
  "ark-bls12-381",
@@ -8148,7 +8148,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sumcheck_macro"
 version = "0.1.0"
-source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#108782e4938bd826104095ed5714442614c811b0"
+source = "git+https://github.com/Lagrange-Labs/dp-crypto.git?branch=feat%2Fhkzg_gpu#56d8fe934369bdbe0fbe20ad8688575c9ee841a5"
 dependencies = [
  "itertools 0.14.0",
  "proc-macro2",

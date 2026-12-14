@@ -2,7 +2,7 @@ use std::{mem, sync::mpsc, thread};
 
 use crate::{
     Element, NextPowerOfTwo, Shape, Tensor,
-    graph::{Direction, Edge, Graph, Node, NodeId, NodeInput, NodeOutput, PortLink, Ports},
+    graph::{Direction, Edge, Graph, Node, NodeId, NodeInput, NodeOutput, PortId, PortLink, Ports},
     iop::prover::{ModelLayers, ModelLayersRef},
     layers::{
         Layer, NodeOut,
@@ -1331,19 +1331,22 @@ where
         self.prepare_inputs(input_tensor?)
     }
 
-    /// Add re-quantization nodes to the model after the node with id `input_node_id`
-    /// It creates as many requant layers as there are output wires of the input node
+    /// Add re-quantization nodes to the model after the node with id `input_node_id`, one per
+    /// given output port of that node; the requant takes that port's place towards all of its
+    /// successors. Output ports without a requant keep feeding their successors directly.
+    ///
+    /// Returns the id of each requant node, with the output port it requantises.
     pub(crate) fn add_requant_layer(
         &mut self,
-        requants: Vec<Requant>,
+        requants: Vec<(usize, Requant)>,
         input_node_id: NodeId,
-    ) -> anyhow::Result<Vec<NodeId>> {
+    ) -> anyhow::Result<Vec<(usize, NodeId)>> {
         ensure!(
             self.graph.node(input_node_id).is_some(),
             "Node {input_node_id} not found in the model"
         );
         // here we collect port links from the source port, since we add one requant _per source port_ only
-        let source_edge_per_requant = self
+        let mut targets_per_source_port = self
             .graph
             .neighbors(input_node_id, Direction::Outgoing)
             .fold(BTreeMap::new(), |mut acc, (_, edge)| {
@@ -1354,13 +1357,18 @@ where
                 }
                 acc
             });
-        // enforce one requant per source port
-        ensure!(
-            source_edge_per_requant.len() == requants.len(),
-            "Unexpected number of requants: expected {}, found {}",
-            source_edge_per_requant.len(),
-            requants.len()
-        );
+        // every requant must replace a connected source port
+        let mut requants_with_targets = Vec::with_capacity(requants.len());
+        for (port, requant) in requants {
+            let targets = targets_per_source_port
+                .remove(&PortId::from(port))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Requant for output port {port} of {input_node_id}, which feeds no node"
+                    )
+                })?;
+            requants_with_targets.push((port, requant, targets));
+        }
         // we can already delete the outgoing edges from the input node now that we have collected all info necessary
         // to do the link with requants layers
         let edges_to_remove = self
@@ -1371,11 +1379,28 @@ where
         for edge_id in edges_to_remove {
             self.graph.remove_edge(&edge_id)?;
         }
+        // reconnect the ports that are not requantised directly to their successors, one edge per
+        // successor as before
+        let direct_links_by_target = targets_per_source_port.into_iter().fold(
+            HashMap::<usize, Vec<(PortId, PortId)>>::new(),
+            |mut acc, (source_port, targets)| {
+                for (target, target_port) in targets {
+                    acc.entry(target)
+                        .or_default()
+                        .push((source_port, target_port));
+                }
+                acc
+            },
+        );
+        for (target, links) in direct_links_by_target {
+            let edge = Edge::new(input_node_id, target, links, None);
+            self.graph.add_edges_raw(vec![edge])?;
+        }
 
-        let requant_nodes = source_edge_per_requant
+        let requant_nodes = requants_with_targets
             .into_iter()
-            .zip(requants.into_iter())
-            .map(|((source_port, targets), requant)| {
+            .map(|(port, requant, targets)| {
+                let source_port = PortId::from(port);
                 // first add the  requant node to be able to  reference it later
                 // when modifying the edges of the model
                 let requant_node_id = self.graph.add_inner(Layer::Requant(requant))?;
@@ -1409,7 +1434,7 @@ where
                     let edge = Edge::new(requant_node_id, target, links, None);
                     self.graph.add_edges_raw(vec![edge])?;
                 }
-                Ok(requant_node_id)
+                Ok((port, requant_node_id))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(requant_nodes)
@@ -2042,7 +2067,11 @@ pub(crate) mod test {
         let (proof, io) = P::prove(&prover_ctx, trace, &model).expect("unable to generate proof");
 
         verify::<_, T, _>(&verifier_ctx, proof, io).unwrap();
-        measure::to_csv("cnn_prover.csv").unwrap();
+        // A fresh file: `to_csv` appends, refusing a file whose header differs from the current
+        // metrics, and the metrics are process-wide, so they vary with the tests run alongside.
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("cnn_prover.csv");
+        measure::to_csv(csv.to_str().unwrap()).unwrap();
     }
 
     type T = Blake3Transcript;

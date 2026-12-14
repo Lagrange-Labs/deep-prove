@@ -37,8 +37,17 @@ pub struct LLMConfig {
     pub norm_epsilon: f32,
     /// The size of the vocabulary of the model, e.g. each token is an integer in [0, vocab_size)
     pub vocab_size: usize,
-    /// The token that signals the end of the sequence.
-    pub eos_token: Token,
+    /// The tokens that signal the end of the sequence: generation stops on any of them. Most
+    /// models have one; Gemma 3 has two (`<eos>` and `<end_of_turn>`), whatever the format it is
+    /// loaded from.
+    pub eos_tokens: Vec<Token>,
+}
+
+impl LLMConfig {
+    /// Whether `token` ends the sequence.
+    pub fn is_eos(&self, token: usize) -> bool {
+        self.eos_tokens.iter().any(|eos| usize::from(*eos) == token)
+    }
 }
 
 /// It contains the structure of the model, like what kind of attention is used.
@@ -158,7 +167,7 @@ impl LLMConfig {
             norm_epsilon,
             num_block,
             vocab_size,
-            eos_token,
+            eos_tokens: vec![eos_token],
         })
     }
 
@@ -192,7 +201,7 @@ impl LLMConfig {
             norm_epsilon,
             vocab_size,
             // only support for gpt2 for now
-            eos_token: 50256usize.into(),
+            eos_tokens: vec![50256usize.into()],
         })
     }
 }

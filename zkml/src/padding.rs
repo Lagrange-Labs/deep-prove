@@ -268,6 +268,7 @@ pub(crate) fn pad_einsum(einsum: EinSum<Element>, si: &mut ShapeInfo) -> Result<
             bias_unpadded_shapes,
             caches,
             requantise,
+            requantised_outputs,
             name,
             ..
         } = einsum;
@@ -299,6 +300,7 @@ pub(crate) fn pad_einsum(einsum: EinSum<Element>, si: &mut ShapeInfo) -> Result<
             bias_unpadded_shapes,
             caches,
             requantise,
+            requantised_outputs,
         })
     } else {
         // This is the case when the previous layer was a flatten
@@ -364,6 +366,7 @@ pub(crate) fn pad_einsum(einsum: EinSum<Element>, si: &mut ShapeInfo) -> Result<
             bias_unpadded_shapes,
             caches,
             requantise,
+            requantised_outputs,
             ..
         } = einsum;
 
@@ -379,6 +382,7 @@ pub(crate) fn pad_einsum(einsum: EinSum<Element>, si: &mut ShapeInfo) -> Result<
             bias_unpadded_shapes,
             caches,
             requantise,
+            requantised_outputs,
         })
     }
 }

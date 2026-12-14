@@ -573,7 +573,7 @@ mod tests {
                 ..
             } = quantised_dense;
 
-            let requantise = requant_layer.unwrap()[0];
+            let requantise = requant_layer.unwrap()[0].1;
 
             let quantised_input = random_input.quantize(&input_scale_factor);
             let dequantised_input = quantised_input.dequantize(&input_scale_factor);

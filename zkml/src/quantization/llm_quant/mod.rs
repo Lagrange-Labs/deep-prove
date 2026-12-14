@@ -8,6 +8,7 @@ use anyhow::Result;
 
 pub mod gemma3;
 pub mod gpt2;
+pub mod llama2;
 pub mod rotation;
 
 pub trait FPTransformModel {
@@ -31,6 +32,7 @@ mod tests {
                     LLMModelLoader,
                     gemma3::{Gemma3, safe_tests::GEMMA3_SAFE_MODEL},
                     gpt2::{GPT2, GPT2_SAFE_MODEL},
+                    llama2::{Llama2, tests::LLAMA2_SAFE_MODEL},
                 },
                 tokenizer::TokenizerLoader,
             },
@@ -119,10 +121,28 @@ mod tests {
         transformed_model_inference_helper::<Gemma3>(GEMMA3_SAFE_MODEL)
     }
 
+    /// The Gemma 3 rewrite leaves the float model's logits unchanged.
     #[test]
-    #[ignore = "Used for comparison of float and quantised model outputs, not a test of the proving system itself"]
     fn compare_float_gemma3() -> anyhow::Result<()> {
         compare_float_models_helper::<Gemma3>(GEMMA3_SAFE_MODEL)
+    }
+
+    /// The Llama 2 rewrite (norm weights folded, Hadamard rotations) leaves the float model's
+    /// logits unchanged.
+    #[test]
+    fn compare_float_llama2() -> anyhow::Result<()> {
+        compare_float_models_helper::<Llama2>(LLAMA2_SAFE_MODEL)
+    }
+
+    #[test]
+    fn llama2_inference() -> anyhow::Result<()> {
+        transformed_model_inference_helper::<Llama2>(LLAMA2_SAFE_MODEL)
+    }
+
+    #[test]
+    #[ignore = "Test requires large machine to run"]
+    fn prove_llama2() -> anyhow::Result<()> {
+        prove_transformed_model_helper::<Llama2>(LLAMA2_SAFE_MODEL)
     }
 
     fn compare_float_models_helper<
@@ -152,19 +172,33 @@ mod tests {
 
         let original_trace = original_driver.run(vec![input_tensor.clone()], &mut store)?;
 
-        let logits_id = driver.md.logits;
+        // The logits are the input of the argmax. (The input of `md.logits`, the final
+        // projection, is the residual stream, which the rewrite rotates.)
+        let argmax_id = driver.md.argmax;
 
         let transformed_logits = transformed_trace
-            .get_step(&logits_id)
+            .get_step(&argmax_id)
             .unwrap()
             .input_tensors()?[0]
             .clone();
         let original_logits = original_trace
-            .get_step(&logits_id)
+            .get_step(&argmax_id)
             .unwrap()
             .input_tensors()?[0]
             .clone();
+        ensure!(
+            transformed_logits.shape() == original_logits.shape(),
+            "Logits of different shapes: {:?} and {:?}",
+            transformed_logits.shape(),
+            original_logits.shape()
+        );
 
+        // f32 rounding through the rewritten weights, relative to the largest logit: a wrong
+        // rewrite moves logits by amounts of the order of the logits themselves.
+        let largest = original_logits
+            .data()
+            .iter()
+            .fold(0f32, |acc, x| acc.max(x.abs()));
         for (transformed, original) in transformed_logits
             .data()
             .iter()
@@ -172,8 +206,9 @@ mod tests {
         {
             let diff = (transformed - original).abs();
             ensure!(
-                diff < 1e-4,
-                "Logits differ by more than 1e-4, got diff {}, transformed {}, original {}",
+                diff <= 1e-4 * largest,
+                "Logits differ by more than 1e-4 of the largest ({largest}), got diff {}, \
+                 transformed {}, original {}",
                 diff,
                 transformed,
                 original
@@ -210,8 +245,8 @@ mod tests {
         driver.model.reset();
 
         // Rewrite the model by applying our transformation rule
-        let (new_driver, model_metadata) =
-            original_driver.into_provable_llm_with_transform::<M>(&tokenizer)?;
+        let (new_driver, model_metadata) = original_driver
+            .into_provable_llm_with_transform::<M>(&tokenizer, crate::seed_from_env_or_rng())?;
 
         // Now we generate the post-transformation trace and extract the logits step data
         let mut store = GenStore::default();
@@ -567,7 +602,7 @@ mod tests {
         // Generate or load the prover & verifier contexts
         let (driver, _) =
             Driver::load_from_model(model_type.clone(), &raw_safe, Some(MAX_CONTEXT))?
-                .into_provable_llm_with_transform::<M>(&tokenizer)?;
+                .into_provable_llm_with_transform::<M>(&tokenizer, crate::seed_from_env_or_rng())?;
 
         let user_tokens =
             driver.random_sequence(MAX_CONTEXT - 2, &mut crate::rng_from_env_or_random());
@@ -598,7 +633,7 @@ mod tests {
 
         // Generate or load the prover & verifier contexts
         let (driver, _) = Driver::load_from_model(model_type.clone(), &raw, Some(MAX_CONTEXT))?
-            .into_provable_llm_with_transform::<M>(&tokenizer)?;
+            .into_provable_llm_with_transform::<M>(&tokenizer, crate::seed_from_env_or_rng())?;
 
         driver.model.describe();
         let (prover_ctx, verifier_ctx) = driver

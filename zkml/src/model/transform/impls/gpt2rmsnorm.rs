@@ -390,9 +390,7 @@ fn rescale_einsum(
     if let Some(name) = einsum.name.as_ref() {
         output = output.with_name(name.clone());
     }
-    if !einsum.requantise {
-        output = output.no_requant();
-    }
+    output = output.with_requant_settings_of(einsum);
     Ok(output)
 }
 
@@ -501,7 +499,7 @@ mod tests {
         let conf = default_pipeline_config().with_float_rules(vec![Box::new(GPT2RMSNorm)]);
 
         let (driver, _metadata) =
-            driver.into_provable_llm(crate::seed_from_env_or_rng(), Some(conf))?;
+            driver.into_provable_llm(&tokenizer, crate::seed_from_env_or_rng(), Some(conf))?;
         let input_tensors = driver.tokens_to_tensor(&user_tokens)?;
         let trace = driver.run_elements(input_tensors, &mut GenStore::default())?;
 

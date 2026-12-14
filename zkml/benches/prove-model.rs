@@ -9,7 +9,10 @@ use zkml::{
     parser::{
         file_cache,
         gguf::RawGGUF,
-        llm::models::gpt2::{GPT2, GPT2_Q8_0},
+        llm::{
+            models::gpt2::{GPT2, GPT2_Q8_0},
+            tokenizer::TokenizerLoader,
+        },
         onnx::FloatOnnxLoader,
     },
     quantization::{AbsoluteMax, ModelMetadata},
@@ -140,8 +143,11 @@ fn inference(c: &mut Criterion) {
             );
         });
 
+        let tokenizer = GPT2::new()
+            .load_tokenizer(&format)
+            .expect("failed to load the GPT2 tokenizer");
         let (driver_elt, _metadata) = driver
-            .into_provable_llm(zkml::seed_from_env_or_rng(), None)
+            .into_provable_llm(&tokenizer, zkml::seed_from_env_or_rng(), None)
             .expect("Driver should be provable");
         let driver_elt: Driver<Element> = driver_elt;
         let inputs_elt = vec![driver_elt.tokens_to_tensor(&user_tokens).unwrap()];

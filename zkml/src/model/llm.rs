@@ -7,7 +7,7 @@
 use crate::{
     iop::chunking::LLMChunkingStrategy,
     parser::llm::{HFTokenizer, metadata::LLMMetadata},
-    quantization::{LLMInferenceObserver, llm_quant::FPTransformModel},
+    quantization::{LLMInferenceObserver, calibration::Calibration, llm_quant::FPTransformModel},
 };
 use std::{
     fmt::Display,
@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::{
-    Element, IO, Proof, Prover, ProverContext, ScalingStrategy, Shape, Tensor,
+    Element, IO, Proof, Prover, ProverContext, Shape, Tensor,
     graph::executor::{Executor, SequentialExecutor},
     iop::{
         chunking::{ChunkingStrategy, DefaultChunkingStrategy},
@@ -48,7 +48,7 @@ use crate::{
 };
 use anyhow::{Context, anyhow, ensure};
 use ark_ff::PrimeField;
-use ark_std::rand::{Rng, SeedableRng, rngs::StdRng};
+use ark_std::rand::Rng;
 use dp_crypto::arkyper::{CommitmentScheme, transcript::blake3::Blake3Transcript};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -199,40 +199,52 @@ impl Driver<f32> {
         })
     }
 
-    /// Quantizes and pads this model, calibrating it over a random sequence drawn from
-    /// `quantization_seed`. The same seed yields the same quantized model.
+    /// The calibration sequences for this model's context window, drawn from `quantization_seed`
+    /// (see [`Calibration`]).
+    fn calibration_sequences(
+        &self,
+        tokenizer: &HFTokenizer,
+        quantization_seed: u64,
+    ) -> anyhow::Result<(usize, Vec<Vec<Token>>)> {
+        let window = self.max_context.unwrap_or(self.md.context_length());
+        let sequences =
+            Calibration::new(quantization_seed).sequences(tokenizer, self.vocab_size(), window)?;
+        Ok((window, sequences))
+    }
+
+    /// Quantizes and pads this model, calibrating it over passages of the calibration corpus drawn
+    /// from `quantization_seed` and tokenized with `tokenizer` (see [`Calibration`]). The same seed
+    /// yields the same quantized model.
+    ///
+    /// `pipeline_config` may add rewrite rules; the calibration is always the driver's own.
     ///
     /// The result can be serialized and deserialized at will to serve
     /// inference+proving for this model.
     pub fn into_provable_llm<'a>(
         self,
+        tokenizer: &HFTokenizer,
         quantization_seed: u64,
-        mut pipeline_config: Option<PipelineConfig<'a, InferenceObserver>>,
+        pipeline_config: Option<PipelineConfig<'a, InferenceObserver>>,
     ) -> anyhow::Result<(Driver<Element>, ModelMetadata)> {
-        let numel = self.max_context.unwrap_or(self.md.context_length());
-        let n_inputs = 1;
-        let mut rng = StdRng::seed_from_u64(quantization_seed);
-        let representative_inputs = (0..n_inputs)
-            .map(|_| {
-                self.random_sequence(numel, &mut rng)
-                    .into_iter()
-                    .map(|t| t.as_number::<f32>())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let (window, sequences) = self.calibration_sequences(tokenizer, quantization_seed)?;
+        let representative_inputs = sequences
+            .into_iter()
+            .map(|sequence| vec![sequence.iter().map(|t| t.as_number::<f32>()).collect()])
+            .collect();
         let quantization_strategy =
-            InferenceObserver::new_with_representative_input(vec![representative_inputs]);
-        let mut conf = pipeline_config.take().unwrap_or_else(|| {
-            // override the shapes to adhere to the expected input shape of the representative inputs
-            default_pipeline_config()
-        });
-
+            InferenceObserver::new_with_representative_input(representative_inputs);
+        // A closure rather than the function itself: `PipelineConfig` is invariant in its
+        // lifetime, so the function's `PipelineConfig<'static>` would not coerce to `'a`.
+        #[allow(clippy::redundant_closure)]
+        let mut conf = pipeline_config.unwrap_or_else(|| default_pipeline_config());
+        ensure!(
+            conf.quant_strategy.is_none(),
+            "An LLM's calibration is set by the driver, not the pipeline configuration"
+        );
         if conf.input_shapes.is_none() {
-            conf = conf.with_input_shapes(vec![Shape::from(vec![numel])]);
+            conf = conf.with_input_shapes(vec![Shape::from(vec![window])]);
         }
-        if conf.quant_strategy.is_none() {
-            conf = conf.with_strategy(quantization_strategy);
-        }
+        conf = conf.with_strategy(quantization_strategy);
         let (mut quantized_model, metadata) = to_quantized(self.model, conf)?;
         // just set to one because we run one token after another to derive the full trace.
         quantized_model.input_shapes = vec![Shape::from(vec![1])];
@@ -249,61 +261,24 @@ impl Driver<f32> {
         ))
     }
 
-    /// Quantizes and pads this model using a specific pipeline configuration.
-    ///
-    /// No quantization seed is recorded: whatever calibration data the strategy holds was chosen
-    /// by the caller.
-    ///
-    /// The result can be serialized and deserialized at will to serve
-    /// inference+proving for this model.
-    pub fn into_provable_llm_with_strategy<'a, S: ScalingStrategy>(
-        self,
-        mut pipeline_config: PipelineConfig<'a, S>,
-    ) -> anyhow::Result<(Driver<Element>, ModelMetadata)> {
-        let numel = self.max_context.unwrap_or(self.md.context_length());
-
-        if pipeline_config.input_shapes.is_none() {
-            pipeline_config = pipeline_config.with_input_shapes(vec![Shape::from(vec![numel])]);
-        }
-
-        let (mut quantized_model, metadata) = to_quantized(self.model, pipeline_config)?;
-        // just set to one because we run one token after another to derive the full trace.
-        quantized_model.input_shapes = vec![Shape::from(vec![1])];
-        Ok((
-            Driver {
-                model: quantized_model,
-                md: self.md,
-                max_context: self.max_context,
-                padding_mode: PaddingMode::Padding,
-                ignore_eos: self.ignore_eos,
-                quantization_seed: None,
-            },
-            metadata,
-        ))
-    }
-
-    /// Adapts this model with `M`'s transform, then quantizes and pads it. Calibration runs over a
-    /// fixed representative prompt, so it draws no randomness and records no seed.
+    /// Adapts this model with `M`'s transform (a rewrite preserving the model's outputs, see
+    /// [`FPTransformModel`]), then quantizes and pads it with the LLM quantization strategy,
+    /// calibrating it as [`Self::into_provable_llm`] does: over corpus passages drawn from
+    /// `quantization_seed` and tokenized with `tokenizer`. The same seed yields the same quantized
+    /// model.
     pub fn into_provable_llm_with_transform<M: FPTransformModel>(
         self,
-        tokeniser: &HFTokenizer,
+        tokenizer: &HFTokenizer,
+        quantization_seed: u64,
     ) -> anyhow::Result<(Driver<Element>, ModelMetadata)> {
         let max_context = self.max_context;
         let ignore_eos = self.ignore_eos;
         let md = self.md.clone();
 
-        let llm_inference_observer =
-            LLMInferenceObserver::new_with_tokeniser(tokeniser.clone(), self.md.clone(), None);
-
-        let representative_input_length = if let Some(length) = max_context {
-            length
-        } else {
-            llm_inference_observer.get_representative_input_length()
-        };
-
+        let (window, sequences) = self.calibration_sequences(tokenizer, quantization_seed)?;
         let pipeline_config = PipelineConfig::<LLMInferenceObserver>::new()
-            .with_input_shapes(vec![Shape::from(vec![representative_input_length])])
-            .with_strategy(llm_inference_observer);
+            .with_input_shapes(vec![Shape::from(vec![window])])
+            .with_strategy(LLMInferenceObserver::new(self.md.clone(), sequences));
 
         let adapted_driver = M::adapt_model(self)?;
         let (mut quantized_model, metadata) = to_quantized(adapted_driver.model, pipeline_config)?;
@@ -316,7 +291,7 @@ impl Driver<f32> {
                 max_context,
                 padding_mode: PaddingMode::Padding,
                 ignore_eos,
-                quantization_seed: None,
+                quantization_seed: Some(quantization_seed),
             },
             metadata,
         ))
@@ -533,7 +508,13 @@ where
         // This thread waits for the results
         let (tx, rx) = mpsc::sync_channel::<WrappedTensor<N>>(10);
         let stop = Arc::new(AtomicBool::new(false));
-        let eos_token: N = self.md.config.eos_token.as_tensor_type_param();
+        let eos_tokens: Vec<N> = self
+            .md
+            .config
+            .eos_tokens
+            .iter()
+            .map(|t| t.as_tensor_type_param())
+            .collect();
         let ignore_eos = self.ignore_eos;
         let handle = {
             let stop = Arc::clone(&stop);
@@ -541,7 +522,7 @@ where
                 let mut generated_tokens = Vec::with_capacity(max_window);
                 while let Ok(tensor) = rx.recv() {
                     let token = tensor.get_data()[0];
-                    if !ignore_eos && token == eos_token {
+                    if !ignore_eos && eos_tokens.contains(&token) {
                         stop.store(true, Ordering::Relaxed);
                         return Ok(generated_tokens);
                     }
@@ -935,15 +916,17 @@ where
         let unpadded_output_len = if self.ignore_eos {
             max_window
         } else {
-            let eos_token = self.md.config.eos_token;
             let eos_token_found = output
                 .data()
                 .iter()
                 .take(max_window) // consider only the first max_window tokens
                 .skip(user_input.len() - 1) // the first user_input.len() - 1 are not meaningful
-                .find_position(|token| token.to_element() as usize == usize::from(eos_token));
-            if let Some(pos) = &eos_token_found {
-                pos.0
+                .find_position(|token| self.md.config.is_eos(token.to_element() as usize));
+            // `pos` counts from the first prediction after the prompt, at index
+            // `user_input.len() - 1`; the run then holds the prompt plus the `pos` tokens
+            // generated before the EOS, all of which the loop below must check.
+            if let Some((pos, _)) = eos_token_found {
+                user_input.len() + pos
             } else {
                 max_window
             }
@@ -1023,7 +1006,11 @@ mod test {
             &RawGGUF::new(model_path.clone()),
             Some(MAX_CONTEXT),
         )?
-        .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+        .into_provable_llm(
+            &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+            crate::seed_from_env_or_rng(),
+            None,
+        )?;
 
         let (prover_ctx, verifier_ctx) = driver
             .context::<C::F, C::Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
@@ -1106,7 +1093,11 @@ mod test {
             &RawGGUF::new(model_path.clone()),
             Some(MAX_CONTEXT),
         )?
-        .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+        .into_provable_llm(
+            &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+            crate::seed_from_env_or_rng(),
+            None,
+        )?;
 
         let sentence = "The sky is";
         let tokenizer = GPT2::new().load_tokenizer(&RawGGUF::new(model_path))?;
@@ -1130,7 +1121,7 @@ mod test {
         // With the stand-in EOS and `ignore_eos` left false, generation stops once
         // that token is produced, well before the full context window.
         let mut stopping_driver = driver.clone();
-        stopping_driver.md.config.eos_token = fake_eos;
+        stopping_driver.md.config.eos_tokens = vec![fake_eos];
         let input_tensor = stopping_driver.tokens_to_tensor(&user_tokens)?;
         let mut store = GenStore::default();
         let stopped_trace = stopping_driver.run_elements(input_tensor, &mut store)?;
@@ -1169,6 +1160,183 @@ mod test {
         Ok(())
     }
 
+    /// A model may have several end-of-sequence tokens (Gemma 3: `<eos>` and `<end_of_turn>`):
+    /// generation stops on any of them, and the verifier accepts a run stopped by any of them.
+    #[test]
+    fn test_llm_driver_stops_on_any_eos_token() -> anyhow::Result<()> {
+        const MAX_CONTEXT: usize = 10;
+        init_test_logging("debug");
+
+        let model_path = file_cache::from_cache(GPT2_Q8_0)?;
+        let tokenizer = GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?;
+        let (mut driver, _metadata) = Driver::load_from_model(
+            GPT2::new(),
+            &RawGGUF::new(model_path.clone()),
+            Some(MAX_CONTEXT),
+        )?
+        .into_provable_llm(&tokenizer, crate::seed_from_env_or_rng(), None)?;
+
+        let user_tokens = tokenizer.tokenize("The sky is");
+        let num_input_tokens = user_tokens.len();
+
+        // Find the second token the model generates, and make it the second of two stand-in EOS
+        // tokens, the first being one the model does not generate here.
+        let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
+        let baseline = driver
+            .run_elements(input_tensor, &mut GenStore::default())?
+            .inputs()[0]
+            .tensor()?
+            .data()
+            .to_vec();
+        let stop_token = baseline[num_input_tokens + 1].to_usize();
+        let unused_token = (0..driver.vocab_size())
+            .find(|t| !baseline.iter().any(|b| b.to_usize() == *t))
+            .expect("a token the model does not generate");
+        driver.md.config.eos_tokens = vec![Token::from(unused_token), Token::from(stop_token)];
+
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(MAX_CONTEXT);
+        let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
+        let trace = driver.run_elements(input_tensor, &mut GenStore::default())?;
+        let stopped_len = trace.inputs()[0].tensor()?.data().len();
+        assert_eq!(
+            stopped_len,
+            num_input_tokens + 1,
+            "generation should stop on the second EOS token, right after one generated token"
+        );
+        let (proof, io) = driver.prove(&prover_ctx, trace)?;
+        verifier_ctx.verify(proof, user_tokens, io)?;
+
+        Ok(())
+    }
+
+    /// A run that stopped at EOS must still have every generated token checked against the
+    /// model's prediction at the previous position. Here the tokens after the prompt are not the
+    /// model's predictions at all: the proof of the forward pass over them is valid, but the
+    /// sequence is not one the model generated, so verification must fail.
+    #[test]
+    fn test_llm_verify_rejects_forged_continuation_before_eos() -> anyhow::Result<()> {
+        const MAX_CONTEXT: usize = 10;
+        init_test_logging("info");
+
+        let model_path = file_cache::from_cache(GPT2_Q8_0)?;
+        let (mut driver, _metadata) = Driver::load_from_model(
+            GPT2::new(),
+            &RawGGUF::new(model_path.clone()),
+            Some(MAX_CONTEXT),
+        )?
+        .into_provable_llm(
+            &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+            crate::seed_from_env_or_rng(),
+            None,
+        )?;
+        let tokenizer = GPT2::new().load_tokenizer(&RawGGUF::new(model_path))?;
+        let user_tokens = tokenizer.tokenize("Thank you for reading.");
+        let num_input_tokens = user_tokens.len();
+
+        // The prompt followed by tokens of our choosing rather than the model's. The stand-in EOS
+        // below is the prediction after the last of them, so pick a continuation where that
+        // prediction does not already occur earlier in the generated range.
+        let mut chosen = None;
+        for suffix in [
+            " banana banana",
+            " purple elephant",
+            " seven lighthouses",
+            " Hello",
+        ] {
+            let forged = [user_tokens.clone(), tokenizer.tokenize(suffix)].concat();
+            let mut store = GenStore::default();
+            let trace = driver.run(vec![driver.tokens_to_tensor(&forged)?], &mut store)?;
+            let predictions = trace.outputs()[0].tensor()?.data().to_vec();
+            let last = predictions[forged.len() - 1];
+            if !predictions[num_input_tokens - 1..forged.len() - 1].contains(&last) {
+                chosen = Some((forged, trace, predictions));
+                break;
+            }
+        }
+        let (forged_tokens, trace, predictions) =
+            chosen.context("no candidate continuation gives a stand-in EOS only at its end")?;
+        let forged_len = forged_tokens.len();
+        assert!(forged_len < MAX_CONTEXT);
+        assert_ne!(
+            predictions[num_input_tokens - 1].to_usize(),
+            forged_tokens[num_input_tokens].0,
+            "the first forged token must differ from what the model predicts after the prompt"
+        );
+
+        // Make the model's prediction after the forged sequence the EOS, so the run looks like
+        // one that generated the forged tokens and then stopped.
+        driver.md.config.eos_tokens = vec![Token::from(predictions[forged_len - 1].to_usize())];
+        driver.with_ignore_eos(false);
+
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(MAX_CONTEXT);
+        let chunking_strategy = LLMChunkingStrategy::from((&trace, &prover_ctx.model_ctx));
+        let (proof, io) = driver.chunked_prove_default_executor(
+            &prover_ctx,
+            trace,
+            Some(1),
+            chunking_strategy,
+        )?;
+
+        assert!(
+            verifier_ctx.verify(proof, user_tokens, io).is_err(),
+            "a continuation the model did not generate was accepted"
+        );
+        Ok(())
+    }
+
+    /// An honest run whose very first generated token is EOS generates nothing, and its proof
+    /// must verify.
+    #[test]
+    fn test_llm_verify_eos_as_first_generated_token() -> anyhow::Result<()> {
+        const MAX_CONTEXT: usize = 10;
+        init_test_logging("info");
+
+        let model_path = file_cache::from_cache(GPT2_Q8_0)?;
+        let (mut driver, _metadata) = Driver::load_from_model(
+            GPT2::new(),
+            &RawGGUF::new(model_path.clone()),
+            Some(MAX_CONTEXT),
+        )?
+        .into_provable_llm(
+            &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+            crate::seed_from_env_or_rng(),
+            None,
+        )?;
+        let tokenizer = GPT2::new().load_tokenizer(&RawGGUF::new(model_path))?;
+        let user_tokens = tokenizer.tokenize("Thank you for reading.");
+        let num_input_tokens = user_tokens.len();
+
+        // Make the model's first prediction after the prompt the EOS.
+        let mut store = GenStore::default();
+        let trace = driver.run(vec![driver.tokens_to_tensor(&user_tokens)?], &mut store)?;
+        let first = trace.outputs()[0].tensor()?.data()[num_input_tokens - 1].to_usize();
+        driver.md.config.eos_tokens = vec![Token::from(first)];
+        driver.with_ignore_eos(false);
+
+        let (prover_ctx, verifier_ctx) = driver
+            .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
+            .with_max_context(MAX_CONTEXT);
+        let mut store = GenStore::default();
+        let trace = driver.run_elements(driver.tokens_to_tensor(&user_tokens)?, &mut store)?;
+        assert_eq!(
+            trace.inputs()[0].tensor()?.data().len(),
+            num_input_tokens,
+            "generation should stop before producing any token"
+        );
+        let chunking_strategy = LLMChunkingStrategy::from((&trace, &prover_ctx.model_ctx));
+        let (proof, io) = driver.chunked_prove_default_executor(
+            &prover_ctx,
+            trace,
+            Some(1),
+            chunking_strategy,
+        )?;
+        verifier_ctx.verify(proof, user_tokens, io)
+    }
+
     #[test]
     #[ignore = "failing test - need to check why"]
     fn test_llm_ctx_serialization() -> anyhow::Result<()> {
@@ -1179,7 +1347,11 @@ mod test {
         let model_path = file_cache::from_cache("toy_gpt2.gguf")?;
         let (driver, _metadata) =
             Driver::load_from_model(GPT2::new(), &RawGGUF::new(model_path.clone()), Some(10))?
-                .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+                .into_provable_llm(
+                    &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+                    crate::seed_from_env_or_rng(),
+                    None,
+                )?;
         let (prover_ctx, _) = driver
             .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
             .with_max_context(10);
@@ -1199,9 +1371,16 @@ mod test {
     fn test_llm_setup_id_records_the_capacity() -> anyhow::Result<()> {
         const CAPACITY: usize = 10;
         let model_path = file_cache::from_cache("gpt2.Q2_K.gguf")?;
-        let (driver, _metadata) =
-            Driver::load_from_model(GPT2::new(), &RawGGUF::new(model_path), Some(CAPACITY))?
-                .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+        let (driver, _metadata) = Driver::load_from_model(
+            GPT2::new(),
+            &RawGGUF::new(model_path.clone()),
+            Some(CAPACITY),
+        )?
+        .into_provable_llm(
+            &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+            crate::seed_from_env_or_rng(),
+            None,
+        )?;
 
         let setup = driver.setup_id::<Pcs>();
         assert_eq!(setup.input_shapes, vec![Shape::from(vec![1usize])]);
@@ -1231,7 +1410,11 @@ mod test {
 
         let raw = RawGGUF::new(model_path.clone());
         let (driver, _metadata) = Driver::load_from_model(GPT2::new(), &raw, Some(10))?
-            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+            .into_provable_llm(
+                &GPT2::new().load_tokenizer(&raw)?,
+                crate::seed_from_env_or_rng(),
+                None,
+            )?;
         test_llm_driver_inference_inner(raw, driver)
     }
 
@@ -1242,7 +1425,11 @@ mod test {
         let raw = RawSafeTensors::from_hugging_face_cached(GPT2_SAFE_MODEL)?;
 
         let (driver, _metadata) = Driver::load_from_model(GPT2::new(), &raw, Some(10))?
-            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+            .into_provable_llm(
+                &GPT2::new().load_tokenizer(&raw)?,
+                crate::seed_from_env_or_rng(),
+                None,
+            )?;
         test_llm_driver_inference_inner(raw, driver)
     }
 
@@ -1313,8 +1500,11 @@ mod test {
         let model_path = file_cache::from_cache(GEMMA3_Q8)?;
         let gguf = RawGGUF::new(model_path.clone());
         let (driver, _metadata) =
-            Driver::load_from_model(Gemma3::new(), &gguf, Some(CONTEXT_SIZE))?
-                .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+            Driver::load_from_model(Gemma3::new(), &gguf, Some(CONTEXT_SIZE))?.into_provable_llm(
+                &Gemma3::new().load_tokenizer(&gguf)?,
+                crate::seed_from_env_or_rng(),
+                None,
+            )?;
 
         println!("LLM DRIVER: config: {:?}", driver.md.config);
 
@@ -1361,7 +1551,11 @@ mod test {
             let gguf = RawGGUF::new(model_path.clone());
             let (driver, _metadata) =
                 Driver::load_from_model(Gemma3::new(), &gguf, Some(MAX_CONTEXT))?
-                    .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+                    .into_provable_llm(
+                        &Gemma3::new().load_tokenizer(&gguf)?,
+                        crate::seed_from_env_or_rng(),
+                        None,
+                    )?;
 
             let (prover_ctx, verifier_ctx) = driver
                 .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?
@@ -1375,7 +1569,7 @@ mod test {
         let mut store = GenStore::default();
         let sentence = "The sky is";
         let loader = TensorLoader::from_path(model_path)?;
-        let tokenizer = HFTokenizer::sentencepiece_from_gguf(&loader)?;
+        let tokenizer = HFTokenizer::from_gguf(&loader)?;
         let user_tokens = tokenizer.tokenize(sentence);
         let input_tensor = driver.tokens_to_tensor(&user_tokens)?;
         let trace = driver.run_elements(input_tensor, &mut store)?;
@@ -1429,7 +1623,11 @@ mod test {
 
         let raw = RawSafeTensors::from_hugging_face_cached(LLAMA2_SAFE_MODEL)?;
         let (driver, _metadata) = Driver::load_from_model(Llama2::new(), &raw, Some(MAX_CONTEXT))?
-            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+            .into_provable_llm(
+                &Llama2::new().load_tokenizer(&raw)?,
+                crate::seed_from_env_or_rng(),
+                None,
+            )?;
 
         let (prover_ctx, verifier_ctx) = driver
             .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?

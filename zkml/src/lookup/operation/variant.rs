@@ -42,7 +42,80 @@ pub enum LookupVariant {
     },
 }
 
+/// The number of [`SHIFT_CHECK_TABLE_BIT_SIZE`]-bit chunks the values of a two-sided normalisation
+/// check with this error bound are range checked in: enough to hold `2 * error_bound`.
+///
+/// A normalisation check (see [`LookupVariant::norm_checks`]) proves that a per-row value `s`
+/// lies within `error_bound` of its target `t`. Per row it range checks both
+/// `u = s - (t - error_bound)` and `w = 2 * error_bound - u` over `[0, 2^(k * chunks))`, each
+/// split in `chunks` chunks looked up in the shift check table, which proves
+/// `0 <= u <= 2 * error_bound`, i.e. `|s - t| <= error_bound`, whatever the size of the bound.
+pub(crate) fn norm_check_chunks(error_bound: Element) -> usize {
+    let span_bits = ceil_log2((2 * error_bound + 1).max(1) as usize).max(1);
+    span_bits.div_ceil(SHIFT_CHECK_TABLE_BIT_SIZE)
+}
+
+/// Split a value in `chunks` little-endian [`SHIFT_CHECK_TABLE_BIT_SIZE`]-bit chunks, or `None`
+/// if it is negative or too large for them, i.e. if the check it belongs to does not hold.
+pub(crate) fn norm_check_value_chunks(value: Element, chunks: usize) -> Option<Vec<Element>> {
+    if value < 0 || (value >> (chunks * SHIFT_CHECK_TABLE_BIT_SIZE)) != 0 {
+        return None;
+    }
+    let mask = (1 << SHIFT_CHECK_TABLE_BIT_SIZE) - 1;
+    Some(
+        (0..chunks)
+            .map(|i| (value >> (i * SHIFT_CHECK_TABLE_BIT_SIZE)) & mask)
+            .collect(),
+    )
+}
+
+/// The per-row values `(u, w)` range checked by a two-sided normalisation check (see
+/// [`norm_check_chunks`]), each split in chunks, for a row whose checked quantity is `value`, or
+/// for a padding row, where both are zero.
+pub(crate) fn norm_check_row_chunks(
+    value: Option<Element>,
+    target: Element,
+    error_bound: Element,
+    chunks: usize,
+) -> Result<(Vec<Element>, Vec<Element>)> {
+    let (u, w) = match value {
+        Some(value) => {
+            let u = value - (target - error_bound);
+            (u, 2 * error_bound - u)
+        }
+        None => (0, 0),
+    };
+    match (
+        norm_check_value_chunks(u, chunks),
+        norm_check_value_chunks(w, chunks),
+    ) {
+        (Some(u_chunks), Some(w_chunks)) => Ok((u_chunks, w_chunks)),
+        _ => bail!(
+            "normalisation check failed: row value {value:?} is not within {error_bound} of its \
+             target {target}"
+        ),
+    }
+}
+
 impl LookupVariant {
+    /// The two-sided checks performed by a [`LookupVariant::Normalisation`], as
+    /// `(target, error_bound, is_sum_of_squares)`: first the sum of squares of each row against
+    /// the normalised magnitude, then, if required, the sum of each row against the normalised sum.
+    /// Empty for the other variants.
+    pub(crate) fn norm_checks(&self) -> Vec<(Element, Element, bool)> {
+        match self {
+            LookupVariant::Normalisation {
+                normalised_magnitude_value,
+                magnitude_error_bound,
+                normalised_sum_value,
+                ..
+            } => std::iter::once((*normalised_magnitude_value, *magnitude_error_bound, true))
+                .chain(normalised_sum_value.map(|(sum, bound)| (sum, bound, false)))
+                .collect(),
+            _ => vec![],
+        }
+    }
+
     /// Returns true if this variant requires normalisation checks.
     pub fn requires_normalisation(&self) -> bool {
         matches!(
@@ -564,5 +637,94 @@ impl<F: PrimeField> ValueExpression<F> {
                 sum_challenge_offset: 1 + number_value_chunks,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod norm_check_tests {
+    use super::*;
+    use crate::curve::F;
+
+    const DIM: usize = 4;
+
+    fn variant(target: Element, bound: Element) -> LookupVariant {
+        LookupVariant::Normalisation {
+            normalised_magnitude_value: target,
+            magnitude_error_bound: bound,
+            normalised_sum_value: None,
+            has_weight: false,
+        }
+    }
+
+    /// The evaluations the verifier receives for one real row (`lt = 1` at row 0) whose lookups
+    /// hold these chunks.
+    fn evals(u_chunks: &[Element], w_chunks: &[Element]) -> Vec<F> {
+        u_chunks
+            .iter()
+            .chain(w_chunks)
+            .map(|v| v.to_field())
+            .collect()
+    }
+
+    #[test]
+    fn chunk_count_covers_twice_the_bound() {
+        assert_eq!(norm_check_chunks(0), 1);
+        assert_eq!(norm_check_chunks((1 << 15) - 1), 1);
+        assert_eq!(norm_check_chunks(1 << 15), 2);
+        assert_eq!(norm_check_chunks(1_000_000), 2);
+        assert_eq!(norm_check_chunks(1 << 31), 3);
+    }
+
+    #[test]
+    fn rows_within_bound_round_trip() -> Result<()> {
+        // Bounds needing one and several chunks.
+        for (target, bound) in [(1_000, 100), (4_000_000, 500_000)] {
+            let chunks = norm_check_chunks(bound);
+            for value in [target - bound, target - 1, target, target + bound] {
+                let (u, w) = norm_check_row_chunks(Some(value), target, bound, chunks)?;
+                assert_eq!(u.len(), chunks);
+                assert!(
+                    u.iter()
+                        .chain(&w)
+                        .all(|c| (0..1 << SHIFT_CHECK_TABLE_BIT_SIZE).contains(c))
+                );
+                let recovered = variant(target, bound).compute_norm_eval(
+                    DIM,
+                    &[F::from(0u64), F::from(0u64)],
+                    &evals(&u, &w),
+                )?;
+                let expected: F = value.to_field();
+                assert_eq!(recovered, vec![expected]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prover_rejects_rows_out_of_bound() {
+        for (target, bound) in [(1_000, 100), (4_000_000, 500_000)] {
+            let chunks = norm_check_chunks(bound);
+            for value in [target - bound - 1, target + bound + 1] {
+                assert!(norm_check_row_chunks(Some(value), target, bound, chunks).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn verifier_rejects_inconsistent_range_checks() -> Result<()> {
+        // A row exceeding the upper limit has u = 2b + 1, which is in range, but then w = -1 is
+        // not. A prover substituting any in-range chunks for w breaks u + w = 2b.
+        let (target, bound) = (4_000_000, 500_000);
+        let chunks = norm_check_chunks(bound);
+        let u = norm_check_value_chunks(2 * bound + 1, chunks).unwrap();
+        for forged_w in [0, 1, 2 * bound] {
+            let w = norm_check_value_chunks(forged_w, chunks).unwrap();
+            assert!(
+                variant(target, bound)
+                    .compute_norm_eval(DIM, &[F::from(0u64), F::from(0u64)], &evals(&u, &w))
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 }

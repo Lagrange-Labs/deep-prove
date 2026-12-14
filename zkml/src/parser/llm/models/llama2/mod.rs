@@ -125,7 +125,7 @@ impl ModelLoader<RawSafeTensors> for Llama2 {
             context_length,
             norm_epsilon,
             vocab_size,
-            eos_token,
+            eos_tokens: vec![eos_token],
         };
 
         // Structure: Llama2 uses RMSNorm + RoPE and no final projection

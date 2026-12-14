@@ -67,7 +67,12 @@ impl LayerInsertion for FeedForwardNetwork {
                     vec![Some(gate_tensor.into()), Some(up.into())],
                     vec![None, up_bias.map(|tensor| tensor.into())],
                 )?
-                .no_requant()
+                // Requantise the up projection (output 1, `U`) but not the gate (output 0, `G`).
+                // The activation's lookup rescales the gate into its table on its own, while the
+                // up projection is multiplied with the table output: at the full width of this
+                // product it would leave the table only a few bits (see the GLU budget in
+                // `LLMInferenceTracker::scaling_factor_for_intermediate_data`).
+                .requant_outputs(vec![1])
                 .with_name(FEED_FORWARD_GATE_EINSUM_NAME.to_owned());
                 model.add_consecutive_layer(Layer::EinSum(glu_einsum), previous_node_id)?
             }

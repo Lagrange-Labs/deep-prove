@@ -173,8 +173,8 @@ pub struct SetupId {
     pub capacity: Option<usize>,
     /// `ZKML_BIT_LEN` at setup time.
     pub bit_len: usize,
-    /// The seed quantization calibration drew its random input from. `None` when calibration drew
-    /// no randomness at all, e.g. when it ran over a fixed representative prompt.
+    /// The seed quantization calibration drew its passages of the calibration corpus from (see
+    /// [`crate::quantization::calibration`]). `None` for models that are not LLMs.
     pub quantization_seed: Option<u64>,
     /// Where the commitment scheme's SRS came from — never the trapdoor itself. `None` for the
     /// identity of a run that has not generated parameters; [`Self::check_compatible`] ignores it,
@@ -856,7 +856,7 @@ mod tests {
         );
     }
 
-    /// Deterministic calibration records no seed on either side, which is a match.
+    /// Parameters without a quantization seed (non-LLM models) match a run without one.
     #[test]
     fn seedless_calibration_matches_seedless_run() {
         let mut params = setup_id();

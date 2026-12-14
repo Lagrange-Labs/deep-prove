@@ -29,6 +29,26 @@ use tracing::trace;
 pub mod layernorm;
 pub mod rmsnorm;
 
+/// The scaling of a normalised output over `dim_size` elements: `BIT_LEN` bits over
+/// `[-sqrt(dim_size), sqrt(dim_size)]`, the range a normalised value can take, so that no row is
+/// ever clamped (a clamped row would fail the magnitude check).
+///
+/// The magnitude check's error bound, `dim_size * (2 / scale + 1)`, grows as the scale shrinks;
+/// the check splits its range checks in as many shift-check chunks as that needs (see
+/// `norm_check_chunks`), so the scale is not limited by the shift-check table's size.
+pub(crate) fn normalised_output_scaling(dim_size: usize) -> ScalingFactor {
+    let bits = *crate::quantization::BIT_LEN;
+    let norm_max = (dim_size as f32).sqrt();
+    let norm_min = -norm_max;
+    let scale = (norm_max - norm_min) / ((1u64 << bits) as f32);
+    ScalingFactor::from_parts(
+        norm_max,
+        norm_min,
+        scale,
+        (-1 << (bits - 1), (1 << (bits - 1)) - 1),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NormalisationCache {
     max_shift: Element,

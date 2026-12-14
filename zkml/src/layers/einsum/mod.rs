@@ -99,6 +99,9 @@ where
     pub caches: Vec<Option<Arc<Mutex<ConcatenationCache<T>>>>>,
     /// Flag to indicate if a requantisation step should be inserted after this layer
     pub(crate) requantise: bool,
+    /// If set, overrides `requantise`: only these outputs get a requantisation step.
+    #[serde(default)]
+    pub(crate) requantised_outputs: Option<Vec<usize>>,
 }
 
 impl<T> EinSum<T>
@@ -221,6 +224,7 @@ where
             bias_unpadded_shapes,
             caches: vec![None; output_count],
             requantise: true,
+            requantised_outputs: None,
         })
     }
 
@@ -295,6 +299,40 @@ where
     pub fn no_requant(self) -> Self {
         Self {
             requantise: false,
+            requantised_outputs: None,
+            ..self
+        }
+    }
+
+    /// Requantise every output when quantised.
+    pub(crate) fn enable_requantisation(&mut self) {
+        self.requantise = true;
+        self.requantised_outputs = None;
+    }
+
+    /// When quantised, requantise only the given outputs, leaving the others at the full width
+    /// of the computation.
+    pub fn requant_outputs(self, outputs: Vec<usize>) -> Self {
+        Self {
+            requantise: false,
+            requantised_outputs: Some(outputs),
+            ..self
+        }
+    }
+
+    /// Whether the `output`-th output gets a requantisation step when quantised.
+    pub fn requantise_output(&self, output: usize) -> bool {
+        match &self.requantised_outputs {
+            Some(outputs) => outputs.contains(&output),
+            None => self.requantise,
+        }
+    }
+
+    /// Carry the requantisation settings of `other` over to this layer.
+    pub(crate) fn with_requant_settings_of<U: TensorTypeParam>(self, other: &EinSum<U>) -> Self {
+        Self {
+            requantise: other.requantise,
+            requantised_outputs: other.requantised_outputs.clone(),
             ..self
         }
     }

@@ -180,6 +180,24 @@ pub fn apply_hadamard_with_perm<const ON_RIGHT: bool, const INVERT: bool>(
     Tensor::<f32>::new(tensor.shape().clone(), scaled_data)
 }
 
+/// The orthogonal rotation of a residual stream of width `dim`, applied along the last dimension
+/// of `tensor` (`ON_RIGHT`) or its first: a single normalised Hadamard matrix when `dim` is a
+/// power of two (e.g. 2048), else, as the GPT-2 and Gemma 3 rewrites do, Hadamard blocks of
+/// `dim - 2^⌊log₂ dim⌋` channels (256 for 768, 128 for 640) around a permutation spreading
+/// channels across blocks ([`apply_hadamard_with_perm`]).
+pub fn apply_residual_hadamard<const ON_RIGHT: bool, const INVERT: bool>(
+    tensor: &Tensor<f32>,
+    dim: usize,
+) -> Result<Tensor<f32>> {
+    ensure!(dim >= 2, "cannot rotate a residual stream of width {dim}");
+    if dim.is_power_of_two() {
+        apply_hadamard::<ON_RIGHT, INVERT>(tensor, dim.ilog2() as usize)
+    } else {
+        let block_size = dim - (1 << dim.ilog2());
+        apply_hadamard_with_perm::<ON_RIGHT, INVERT>(tensor, block_size.ilog2() as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -65,9 +65,10 @@ impl GraphRuner for GPT2Runner {
         InferenceEngine,
         Vec<Tensor<Element>>,
     )> {
-        let (driver, _metadata) =
-            Driver::load_from_model(GPT2::new(), &RawGGUF::new(self.gguf_path.clone()), Some(10))?
-                .into_provable_llm(zkml::seed_from_env_or_rng(), None)?;
+        let raw = RawGGUF::new(self.gguf_path.clone());
+        let tokenizer = GPT2::new().load_tokenizer(&raw)?;
+        let (driver, _metadata) = Driver::load_from_model(GPT2::new(), &raw, Some(10))?
+            .into_provable_llm(&tokenizer, zkml::seed_from_env_or_rng(), None)?;
         let input_tensor = Tensor::new(
             vec![self.user_input.len()].into(),
             self.user_input

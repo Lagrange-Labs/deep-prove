@@ -15,13 +15,13 @@ use crate::{
     to_field,
 };
 
+pub mod calibration;
 pub mod llm_quant;
 
 pub use metadata::ModelMetadata;
 pub use strategy::{
     AbsoluteMax, InferenceObserver, InferenceTracker, InferenceTrackingMode, ScalingStrategy,
-    ScalingStrategyKind,
-    llm::{LLMInferenceObserver, get_default_prompt},
+    ScalingStrategyKind, llm::LLMInferenceObserver,
 };
 
 // Get BIT_LEN from environment variable or use default value
@@ -29,7 +29,7 @@ pub static BIT_LEN: LazyLock<usize> = LazyLock::new(|| {
     env::var("ZKML_BIT_LEN")
         .ok()
         .and_then(|val| val.parse::<usize>().ok())
-        .unwrap_or(12) // Default value if env var is not set or invalid
+        .unwrap_or(16) // Default value if env var is not set or invalid
 });
 
 /// symmetric quantization range

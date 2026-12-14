@@ -61,6 +61,7 @@ impl EinSum<f32> {
 
         // Now we can iterate through the rhs (that are either constant tensors or inputs) and calculate the requant info for each
         let (requants, quant_weights, quant_biases, output_scaling_factors) = izip!(
+            0..,
             self.constant_tensors.iter(),
             self.biases.iter(),
             output_scaling_factors.iter()
@@ -68,7 +69,7 @@ impl EinSum<f32> {
         .try_fold(
             (vec![], vec![], vec![], vec![]),
             |(mut requants, mut weight, mut bias, mut output_scalings),
-             (weight_opt, bias_opt, output_scaling)| {
+             (output_index, weight_opt, bias_opt, output_scaling)| {
                 let intermediate_bit_size = if bias_opt.is_some() {
                     lhs_bit_size + *quantization::BIT_LEN + contraction_bits + 1 // If we have a bias we need an extra bit for the addition
                 } else {
@@ -98,8 +99,8 @@ impl EinSum<f32> {
                     );
                     let quantized_weight = weight_tensor.quantize(&weight_scaling);
                     let quantized_bias = bias_opt.as_ref().map(|bias| bias.quantize(&bias_scaling));
-                    // If `self.requantise` is set to `true` we include a requantisation step after evaluation
-                    if self.requantise() {
+                    // If this output is to be requantised we include a requantisation step after evaluation
+                    if self.requantise_output(output_index) {
                         let requant = Requant::from_scaling_factors(
                             lhs_input_scaling,
                             weight_scaling,
@@ -107,7 +108,7 @@ impl EinSum<f32> {
                             intermediate_bit_size,
                         );
 
-                        requants.push(requant);
+                        requants.push((output_index, requant));
                         output_scalings.push(*output_scaling);
                     } else {
                         // Otherwise we return no requant step and calculate the output scaling factor accordingly
@@ -143,15 +144,15 @@ impl EinSum<f32> {
                         intermediate_bit_size - 1,
                     );
                     let quantized_bias = bias_opt.as_ref().map(|bias| bias.quantize(&bias_scaling));
-                    // If `self.requantise` is set to `true` we include a requantisation step after evaluation
-                    if self.requantise {
+                    // If this output is to be requantised we include a requantisation step after evaluation
+                    if self.requantise_output(output_index) {
                         let requant = Requant::from_scaling_factors(
                             lhs_input_scaling,
                             rhs_input_scaling,
                             *output_scaling,
                             intermediate_bit_size,
                         );
-                        requants.push(requant);
+                        requants.push((output_index, requant));
                         output_scalings.push(*output_scaling);
                     } else {
                         // Otherwise we return no requant step and calculate the output scaling factor accordingly
@@ -171,7 +172,7 @@ impl EinSum<f32> {
                     bias.push(quantized_bias);
                 }
                 Result::<(
-                    Vec<Requant>,
+                    Vec<(usize, Requant)>,
                     Vec<Option<TensorHandle<Element>>>,
                     Vec<Option<TensorHandle<Element>>>,
                     Vec<ScalingFactor>,
@@ -206,10 +207,11 @@ impl EinSum<f32> {
             bias_unpadded_shapes: self.bias_unpadded_shapes,
             caches,
             requantise: self.requantise,
+            requantised_outputs: self.requantised_outputs,
         };
 
         if !requants.is_empty() {
-            QuantizeOutput::new(quantized_op, output_scaling_factors).with_requants(requants)
+            QuantizeOutput::new(quantized_op, output_scaling_factors).with_port_requants(requants)
         } else {
             Ok(QuantizeOutput::new(quantized_op, output_scaling_factors))
         }

@@ -213,9 +213,15 @@ impl LLMInferenceTracker {
             let contraction_size = ceil_log2(self.llm_metadata.config.intermediate_size);
             let max_bits = 63usize;
             let available_bits = if !uses_glu {
+                // A plain activation's table output feeds the down projection directly, so the
+                // table has to leave room for that layer's accumulation.
                 max_bits - contraction_size - *quantization::BIT_LEN - 1 - FIXED_POINT_SCALE
             } else {
-                max_bits - contraction_size - 2 * *quantization::BIT_LEN - FIXED_POINT_SCALE
+                // In a GLU, the table output is multiplied by the up projection, which is
+                // requantised to BIT_LEN bits beforehand, and the product is requantised before
+                // the down projection. That requantisation bounds the table:
+                // (table + BIT_LEN + 1) + FIXED_POINT_SCALE <= 63.
+                max_bits - FIXED_POINT_SCALE - *quantization::BIT_LEN
             };
             let bit_size = (available_bits - 1).min(SHIFT_CHECK_TABLE_BIT_SIZE - 1);
             ScalingFactor::from_absolute_max(

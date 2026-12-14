@@ -2285,7 +2285,10 @@ mod test {
         parser::{
             file_cache,
             gguf::RawGGUF,
-            llm::models::gpt2::{GPT2, GPT2_Q8_0},
+            llm::{
+                models::gpt2::{GPT2, GPT2_Q8_0},
+                tokenizer::TokenizerLoader,
+            },
         },
         testing::Pcs,
     };
@@ -2329,7 +2332,11 @@ mod test {
                 &RawGGUF::new(model_path.clone()),
                 Some(MAX_CONTEXT),
             )?
-            .into_provable_llm(crate::seed_from_env_or_rng(), None)?;
+            .into_provable_llm(
+                &GPT2::new().load_tokenizer(&RawGGUF::new(model_path.clone()))?,
+                crate::seed_from_env_or_rng(),
+                None,
+            )?;
 
             let ctx = driver
                 .context::<F, Pcs>(&crate::srs::SrsSource::insecure_for_tests())?

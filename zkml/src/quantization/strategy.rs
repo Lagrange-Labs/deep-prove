@@ -532,8 +532,8 @@ fn quantize_model<S: ScalingStrategy>(
     // previous node
     for (input_node_id, requant) in requant_layers {
         let requant_ids = model.add_requant_layer(requant, input_node_id)?;
-        for (i, requant_id) in requant_ids.into_iter().enumerate() {
-            let node_out = NodeOutput::new(input_node_id, i);
+        for (port, requant_id) in requant_ids {
+            let node_out = NodeOutput::new(input_node_id, port);
             let scaling_factor = md.get_output_layer_scaling(node_out)?;
 
             md.insert_layer_scalings(requant_id, vec![scaling_factor], vec![scaling_factor]);

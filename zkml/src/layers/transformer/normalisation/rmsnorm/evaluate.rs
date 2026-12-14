@@ -96,8 +96,23 @@ impl RMSNorm<Element> {
             .get_quantisation_scaling_factors()
             .context("Quantisation scaling factors not found for RMSNorm evaluation")?;
 
-        let squared = input.clone().mul(input.clone())?;
-        let summed = squared.sum_dim(-1);
+        // Each row's sum of squares, accumulated in `i128`: it only serves to compute the
+        // normalising multiplier below, and wide inputs (e.g. a 32-bit residual stream) overflow
+        // `i64` once squared and summed.
+        let row_len = *shape
+            .dims
+            .last()
+            .context("RMSNorm input has no dimension")?;
+        let input_sumsq_data: Vec<i128> = input
+            .get_data()
+            .chunks(row_len)
+            .map(|row| row.iter().map(|&x| x as i128 * x as i128).sum())
+            .collect();
+        let mut multiplier_shape = shape.clone();
+        *multiplier_shape
+            .dims
+            .last_mut()
+            .context("RMSNorm input has no dimension")? = 1;
 
         // ── Why we don't use epsilon in the quantised path ─────────────────────
         //
@@ -130,9 +145,6 @@ impl RMSNorm<Element> {
         //   the fract/shift decomposition below. Output will be all zeros.
         //   In practice zero rows don't occur (quantisation spreads values).
         // ───────────────────────────────────────────────────────────────────────
-
-        let input_sumsq_data: Vec<Element> = summed.get_data();
-        let multiplier_shape = summed.shape();
 
         // Normalisation check parameters (same formula used by the prover/verifier
         // in variant/proving.rs and variant/verifying.rs).
@@ -235,34 +247,10 @@ mod tests {
         let output_native = outputs[0].to_native();
         let output_scaling = ScalingFactor::from_tensor(&output_native, None);
 
-        // We want to calculate the largest quantisation domain that will allow us to fit the magnitude normalisation check into
-        // a single shift check table. This means we need twice the error bound to have a bit length <= SHIFT_CHECK_TABLE_BIT_SIZE.
-        // The error bound is normalisation_dim_size * (1.0 / normalisation_scaling_factor + 0.25) so we can rearrange to find the normalisation_scaling_factor that will allow us to fit into the table.
-        // The rearrangement gives us (2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25 >= 1.0 / normalisation_scaling_factor, so normalisation_scaling_factor >= 1.0 / ((2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25).
-        let minimum_normalising_scale = 2.0
-            / ((1u64 << (SHIFT_CHECK_TABLE_BIT_SIZE - 1)) as f32
-                / layer.normalisation_dim_size as f32
-                - 1.0);
-
-        // The scale is calculated as (float_max - float_min) / (quant_max - quant_min)
-        let mut normalisation_bits = *quantization::BIT_LEN;
-        let norm_max = (layer.normalisation_dim_size() as f32).sqrt();
-        let norm_min = -norm_max;
-
-        let mut test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-        while test_scale < minimum_normalising_scale && normalisation_bits > 1 {
-            normalisation_bits -= 1;
-            test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-        }
-
-        let norm_quant_min: Element = -1 << (normalisation_bits - 1);
-        let norm_quant_max: Element = (1 << (normalisation_bits - 1)) - 1;
-        let normalisation_scaling_factor = ScalingFactor::from_parts(
-            norm_max,
-            norm_min,
-            test_scale,
-            (norm_quant_min, norm_quant_max),
-        );
+        let normalisation_scaling_factor =
+            crate::layers::transformer::normalisation::normalised_output_scaling(
+                layer.normalisation_dim_size(),
+            );
 
         let QuantizeOutput { quantized_op, .. } = layer
             .quantise(input_scaling, normalisation_scaling_factor, output_scaling)
@@ -373,29 +361,10 @@ mod tests {
         let output_native = outputs[0].to_native();
         let output_scaling = ScalingFactor::from_tensor(&output_native, None);
 
-        let minimum_normalising_scale = 2.0
-            / ((1u64 << (SHIFT_CHECK_TABLE_BIT_SIZE - 1)) as f32
-                / layer.normalisation_dim_size as f32
-                - 1.0);
-
-        let mut normalisation_bits = *quantization::BIT_LEN;
-        let norm_max = (layer.normalisation_dim_size() as f32).sqrt();
-        let norm_min = -norm_max;
-
-        let mut test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-        while test_scale < minimum_normalising_scale && normalisation_bits > 1 {
-            normalisation_bits -= 1;
-            test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-        }
-
-        let norm_quant_min: Element = -1 << (normalisation_bits - 1);
-        let norm_quant_max: Element = (1 << (normalisation_bits - 1)) - 1;
-        let normalisation_scaling_factor = ScalingFactor::from_parts(
-            norm_max,
-            norm_min,
-            test_scale,
-            (norm_quant_min, norm_quant_max),
-        );
+        let normalisation_scaling_factor =
+            crate::layers::transformer::normalisation::normalised_output_scaling(
+                layer.normalisation_dim_size(),
+            );
 
         let QuantizeOutput { quantized_op, .. } = layer
             .quantise(input_scaling, normalisation_scaling_factor, output_scaling)
@@ -448,34 +417,10 @@ mod tests {
             let output_native = outputs[0].to_native();
             let output_scaling = ScalingFactor::from_tensor(&output_native, None);
 
-            // We want to calculate the largest quantisation domain that will allow us to fit the magnitude normalisation check into
-            // a single shift check table. This means we need twice the error bound to have a bit length <= SHIFT_CHECK_TABLE_BIT_SIZE.
-            // The error bound is normalisation_dim_size * (1.0 / normalisation_scaling_factor + 0.25) so we can rearrange to find the normalisation_scaling_factor that will allow us to fit into the table.
-            // The rearrangement gives us (2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25 >= 1.0 / normalisation_scaling_factor, so normalisation_scaling_factor >= 1.0 / ((2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25).
-            let minimum_normalising_scale = 2.0
-            / ((1u64 << (SHIFT_CHECK_TABLE_BIT_SIZE - 1)) as f32
-                / input_shape.dim(-1) as f32
-                - 1.0);
-
-            // The scale is calculated as (float_max - float_min) / (quant_max - quant_min)
-            let mut normalisation_bits = *quantization::BIT_LEN;
-            let norm_max = (layer.normalisation_dim_size() as f32).sqrt();
-            let norm_min = -norm_max;
-
-            let mut test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-            while test_scale < minimum_normalising_scale && normalisation_bits > 1 {
-                normalisation_bits -= 1;
-                test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-            }
-
-            let norm_quant_min: Element = -1 << (normalisation_bits - 1);
-            let norm_quant_max: Element = (1 << (normalisation_bits - 1)) - 1;
-            let normalisation_scaling_factor = ScalingFactor::from_parts(
-                norm_max,
-                norm_min,
-                test_scale,
-                (norm_quant_min, norm_quant_max),
-            );
+            let normalisation_scaling_factor =
+                crate::layers::transformer::normalisation::normalised_output_scaling(
+                    layer.normalisation_dim_size(),
+                );
 
             let QuantizeOutput { quantized_op, .. } = layer.quantise(input_scaling, normalisation_scaling_factor, output_scaling).unwrap();
 

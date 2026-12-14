@@ -405,38 +405,10 @@ mod tests {
             let output_native = outputs[0].to_native();
             let output_scaling = ScalingFactor::from_tensor(&output_native, None);
 
-            let norm_max = (layer.normalisation_dim_size() as f32).sqrt();
-            let norm_min = -norm_max;
-
-            let intermediate_scaling_factor = ScalingFactor::from_span(norm_min, norm_max, None);
-
-            // We want to calculate the largest quantisation domain that will allow us to fit the magnitude normalisation check into
-            // a single shift check table. This means we need twice the error bound to have a bit length <= SHIFT_CHECK_TABLE_BIT_SIZE.
-            // The error bound is normalisation_dim_size * (1.0 / normalisation_scaling_factor + 0.25) so we can rearrange to find the normalisation_scaling_factor that will allow us to fit into the table.
-            // The rearrangement gives us (2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25 >= 1.0 / normalisation_scaling_factor, so normalisation_scaling_factor >= 1.0 / ((2^SHIFT_CHECK_TABLE_BIT_SIZE / normalisation_dim_size) - 0.25).
-            let minimum_normalising_scale = 2.0
-            / ((1u64 << (SHIFT_CHECK_TABLE_BIT_SIZE - 1)) as f32
-                / layer.normalisation_dim_size as f32
-                - 1.0);
-
-            // The scale is calculated as (float_max - float_min) / (quant_max - quant_min)
-            let mut normalisation_bits = *quantization::BIT_LEN;
-            let norm_min = intermediate_scaling_factor.min() - 1.0f32;
-            let norm_max = intermediate_scaling_factor.max() + 1.0f32;
-
-            let mut test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-            while test_scale < minimum_normalising_scale && normalisation_bits > 1 {
-                normalisation_bits -= 1;
-                test_scale = (norm_max - norm_min) / ((1 << normalisation_bits) as f32);
-            }
-            let norm_quant_min: Element = -1 << (normalisation_bits - 1);
-            let norm_quant_max: Element = (1 << (normalisation_bits - 1)) - 1;
-            let normalisation_scaling_factor = ScalingFactor::from_parts(
-                norm_max,
-                norm_min,
-                test_scale,
-                (norm_quant_min, norm_quant_max),
-            );
+            let normalisation_scaling_factor =
+                crate::layers::transformer::normalisation::normalised_output_scaling(
+                    layer.normalisation_dim_size(),
+                );
 
             let QuantizeOutput { quantized_op, .. } = layer.quantise(input_scaling, normalisation_scaling_factor, output_scaling).unwrap();
 
